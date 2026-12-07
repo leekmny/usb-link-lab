@@ -504,7 +504,7 @@ class TranslatorService:
 
             if payload.get("provider"):
                 p = str(payload["provider"]).strip().lower()
-                if p in ("auto", "offline", "google_free", "openai", "deepl", "google"):
+                if p in ("auto", "offline", "google_free", "mymemory", "openai", "deepl", "google"):
                     self.config.provider = p
             return self.config.to_public_dict()
 
@@ -607,13 +607,23 @@ class TranslatorService:
             return self._call_deepl(text, src, dst), "deepl"
         if mode == "google":
             return self._call_google_cloud(text, src, dst), "google"
-        if mode == "google_free":
+        if mode == "mymemory":
             try:
-                return self._call_google_free(text, src, dst), "google_free"
+                return self._call_mymemory(text, src, dst), "mymemory"
             except Exception:
                 if self.config.allow_offline_fallback:
                     return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
                 raise
+        if mode == "google_free":
+            try:
+                return self._call_google_free(text, src, dst), "google_free"
+            except Exception:
+                try:
+                    return self._call_mymemory(text, src, dst), "mymemory"
+                except Exception:
+                    if self.config.allow_offline_fallback:
+                        return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
+                    raise
 
         # mode == "auto"
         if self.config.openai_api_key:
@@ -637,9 +647,12 @@ class TranslatorService:
         try:
             return self._call_google_free(text, src, dst), "google_free"
         except Exception:
-            if self.config.allow_offline_fallback:
-                return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
-            raise
+            try:
+                return self._call_mymemory(text, src, dst), "mymemory"
+            except Exception:
+                if self.config.allow_offline_fallback:
+                    return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
+                raise
 
     def _http_json(
         self,
@@ -659,6 +672,19 @@ class TranslatorService:
             req.add_header(k, v)
         with urllib.request.urlopen(req, timeout=timeout or self.config.timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _call_mymemory(self, text: str, src: str, dst: str) -> str:
+        qs = urllib.parse.urlencode({"q": text, "langpair": f"{src}|{dst}"})
+        payload = self._http_json(
+            f"https://api.mymemory.translated.net/get?{qs}",
+            timeout=min(3.0, self.config.timeout_sec),
+        )
+        if not isinstance(payload, dict) or int(payload.get("responseStatus") or 0) != 200:
+            raise ValueError("mymemory error status")
+        result = str((payload.get("responseData") or {}).get("translatedText") or "").strip()
+        if not result or result.upper().startswith("MYMEMORY WARNING"):
+            raise ValueError("empty or rate-limited mymemory result")
+        return result
 
     def _call_google_free(self, text: str, src: str, dst: str) -> str:
         qs = urllib.parse.urlencode({"client": "gtx", "sl": src, "tl": dst, "dt": "t", "q": text})
