@@ -29,7 +29,7 @@ TRANSLATION_HUB = translator.TranslationHub()
 
 
 def relay_translations_path():
-    return Path(os.environ.get("ULAB_TRANSLATIONS_PATH", "/run/ulab-relay/translations.json"))
+    return Path(os.environ.get("ULAB_TRANSLATIONS_PATH", "/run/ulab-relay/private/translations.json"))
 
 
 def _relay_translation_watcher():
@@ -96,12 +96,18 @@ def status():
     throttled = cached("power",5,lambda: command(["vcgencmd","get_throttled"]))
     proc = cached("service",2,lambda: command(["systemctl","show","ulab-relay","-p","ActiveState","--value"]))
     capture = optional(lambda:cap.request_ctl({"action":"list"}))
-    optional(lambda:TRANSLATION_HUB.ingest_relay_file(relay_translations_path()))
+    tx_path = relay_translations_path()
+    optional(lambda:TRANSLATION_HUB.ingest_relay_file(tx_path))
+    relay_tx = optional(lambda:translator.relay_control_request(tx_path,{"action":"status"},timeout=1.0))
+    if isinstance(relay_tx,dict) and isinstance(relay_tx.get("config"),dict):
+        TRANSLATION_HUB.service.apply_config_snapshot(relay_tx["config"])
+    tx_snap = TRANSLATION_HUB.snapshot()
+    tx_snap["relay_synced"] = isinstance(relay_tx,dict)
     return {"relay":data,"health":{"temperature": optional(lambda:round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text())/1000,1)),
                   "memory_percent":optional(memory),"throttled":throttled,"iphone_usb":optional(phone),
                   "gadget_up":gadget,"service":proc,"iphone_mux":bool(mux) if mux is not None else None},
             "capture":capture or {"interfaces":{},"captures":[],"active":[],"free":None,"unavailable":True},
-            "translation":TRANSLATION_HUB.snapshot(),
+            "translation":tx_snap,
             "local_display":graphical(),"token":TOKEN,"uptime":round(time.monotonic()-started)}
 
 
@@ -208,6 +214,10 @@ class Page(BaseHTTPRequestHandler):
             while True:
                 try:
                     item = sub.get(timeout=4.0)
+                    if isinstance(item,dict) and item.get("event")=="resync_close":
+                        self.wfile.write(b'data: {"event":"resync"}\n\n')
+                        self.wfile.flush()
+                        return
                     line = json.dumps(item,ensure_ascii=False)
                     self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
                 except queue.Empty:
@@ -238,13 +248,25 @@ class Page(BaseHTTPRequestHandler):
                 val=None
             elif action=="translate":
                 role=str(req.get("role") or "dashboard").strip().lower()
-                created, record=TRANSLATION_HUB.submit_sync(req,bound_role=role)
+                created, record=TRANSLATION_HUB.submit_sync(req,bound_role=role,origin="dashboard_input")
                 val={"created":created,"message":record}
             elif action=="translate/rules":
-                val=TRANSLATION_HUB.service.update_rules(req)
+                tx_path=relay_translations_path()
+                relay_cfg=translator.relay_control_request(
+                    tx_path,{"action":"rules","payload":req,"require_consent":True})
+                if isinstance(relay_cfg,dict):
+                    TRANSLATION_HUB.service.apply_config_snapshot(relay_cfg)
+                    val={**relay_cfg,"relay_synced":True}
+                else:
+                    local_cfg=TRANSLATION_HUB.service.update_rules(req,require_consent_for_external=True)
+                    val={**local_cfg,"relay_synced":False}
             elif action=="translate/clear":
-                TRANSLATION_HUB.clear_history()
-                val=None
+                tx_path=relay_translations_path()
+                relay_cleared=translator.relay_control_request(tx_path,{"action":"clear"})
+                if relay_cleared is None and tx_path.is_file():
+                    optional(lambda:tx_path.unlink(missing_ok=True))
+                rev=TRANSLATION_HUB.clear_history()
+                val={"cleared_revision":rev,"relay_synced":relay_cleared is not None}
             else:
                 return self.send_error(404)
             return self.json({"ok":True,"value":val})

@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Real-time bidirectional translation, echo-loop guard, and passive ULAB v1 stream tap for Pi 5."""
+"""Passive ULAB v1 wire observer, echo-loop guard, and opt-in translator for Pi 5."""
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
 import re
+import secrets
+import socket
 import struct
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+try:
+    import grp
+except ImportError:  # Windows
+    grp = None  # type: ignore[assignment]
 
 MODE_NAMES: dict[int, str] = {
     0: "PLAINTEXT",
@@ -27,6 +37,16 @@ MODE_NAMES: dict[int, str] = {
     2: "CHACHA20POLY1305",
     3: "HMACSHA256",
 }
+
+ALLOWED_PROVIDERS: tuple[str, ...] = (
+    "offline",
+    "google_free",
+    "mymemory",
+    "openai",
+    "deepl",
+    "google",
+)
+EXTERNAL_PROVIDERS: frozenset[str] = frozenset(p for p in ALLOWED_PROVIDERS if p != "offline")
 
 SUPPORTED_LANG_NAMES: dict[str, str] = {
     "ko": "Korean",
@@ -38,11 +58,22 @@ SUPPORTED_LANG_NAMES: dict[str, str] = {
     "de": "German",
     "ru": "Russian",
 }
-
 DEEPL_LANG_MAP: dict[str, str] = {k: k.upper() for k in SUPPORTED_LANG_NAMES}
 
-MAX_RECORD_LEN = 1048576
-MAX_TRANSLATE_TEXT_BYTES = 65536
+CHUNK_SIZE = 65_536
+MAX_JSON_SIZE = 4_096
+MAX_TEXT_SIZE = 1_048_576
+MAX_FILE_SIZE = 1_073_741_824
+MAX_RECORD_LEN = 1_048_576
+MAX_SEQUENCE = (1 << 32) - 1
+MAX_BODY_BYTES = 1 << 32
+MAX_ITEM_IDS = 4_096
+UINT64_MAX = (1 << 64) - 1
+ZERO_ID_HEX = "00" * 16
+TEXT_MEDIA_TYPE = "text/plain; charset=utf-8"
+LOWERCASE_SHA256 = re.compile(r"[0-9a-f]{64}")
+LANG_CODE_RE = re.compile(r"^[a-z]{2,8}$")
+WINDOWS_DEVICE_RE = re.compile(r"CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", re.ASCII | re.IGNORECASE)
 
 
 def utc_now() -> str:
@@ -53,18 +84,65 @@ def peer_of(sender: str) -> str:
     return "phone" if sender == "laptop" else "laptop"
 
 
+def resolve_operator_gid() -> int | None:
+    """Resolve optional private desktop operator group GID on Raspberry Pi OS."""
+    if grp is None:
+        return None
+    group_name = os.environ.get("ULAB_OPERATOR_GROUP", "").strip()
+    if not group_name:
+        return None
+    try:
+        return int(grp.getgrnam(group_name).gr_gid)
+    except (KeyError, ValueError, OSError):
+        return None
+
+
+def ensure_private_dir(directory: Path, operator_gid: int | None = None) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    gid = resolve_operator_gid() if operator_gid is None else operator_gid
+    with suppress(OSError):
+        if directory.name in ("private", "translator"):
+            os.chmod(directory, 0o750 if gid is not None else 0o700)
+            if gid is not None and hasattr(os, "chown"):
+                os.chown(directory, -1, gid)
+
+
+def apply_private_permissions(path: Path, *, is_socket: bool = False, operator_gid: int | None = None) -> None:
+    gid = resolve_operator_gid() if operator_gid is None else operator_gid
+    mode = (0o660 if is_socket else 0o640) if gid is not None else 0o600
+    with suppress(OSError):
+        os.chmod(path, mode)
+    if gid is not None and hasattr(os, "chown"):
+        with suppress(OSError):
+            os.chown(path, -1, gid)
+
+
+def truncate_utf8_clean(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate a valid Unicode string to at most max_bytes UTF-8 bytes without splitting codepoints."""
+    if max_bytes <= 0:
+        return ("", bool(text))
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    cut = max_bytes
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8"), True
+
+
 def load_env_file(path: Path | None = None) -> None:
-    """Lightweight stdlib .env loader (no external dependency required on Pi OS)."""
+    """Fault-tolerant stdlib .env loader."""
+    env_override = os.environ.get("ULAB_TRANSLATOR_ENV", "").strip()
     candidates = [path] if path else [
-        Path(os.environ.get("ULAB_TRANSLATOR_ENV", "")) if os.environ.get("ULAB_TRANSLATOR_ENV") else None,
+        Path(env_override) if env_override else None,
         Path("/etc/ulab/translator.env"),
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parent / ".env",
     ]
     for candidate in candidates:
-        if not candidate or not candidate.is_file():
+        if not candidate:
             continue
         try:
+            if not candidate.is_file():
+                continue
             for raw_line in candidate.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -74,18 +152,16 @@ def load_env_file(path: Path | None = None) -> None:
                 val = val.strip().strip("'\"")
                 if key and key not in os.environ:
                     os.environ[key] = val
-        except OSError:
+        except (OSError, UnicodeError):
             continue
 
 
-def parse_auto_rules(raw: str) -> dict[str, str]:
-    rules: dict[str, str] = {
-        "ko": "en",
-        "en": "ko",
-        "ja": "ko",
-        "zh": "ko",
-        "default": "ko",
-    }
+def default_auto_rules() -> dict[str, str]:
+    return {"ko": "en", "en": "ko", "ja": "ko", "zh": "ko", "default": "ko"}
+
+
+def parse_auto_rules(raw: str, warnings: list[str] | None = None) -> dict[str, str]:
+    rules = default_auto_rules()
     if not raw or not raw.strip():
         return rules
     for item in raw.split(","):
@@ -94,14 +170,18 @@ def parse_auto_rules(raw: str) -> dict[str, str]:
             continue
         sep = "->" if "->" in token else ":"
         if sep not in token:
+            if warnings is not None:
+                warnings.append("ignored malformed AUTO_LANG_RULES entry")
             continue
         src, dst = token.split(sep, 1)
-        src_clean = src.strip().lower()
+        src_clean = "default" if src.strip() == "*" else src.strip().lower()
         dst_clean = dst.strip().lower()
-        if src_clean == "*":
-            src_clean = "default"
-        if src_clean and dst_clean:
+        valid_src = src_clean == "default" or bool(LANG_CODE_RE.fullmatch(src_clean))
+        valid_dst = bool(LANG_CODE_RE.fullmatch(dst_clean))
+        if valid_src and valid_dst:
             rules[src_clean] = dst_clean
+        elif warnings is not None:
+            warnings.append("ignored invalid language code in AUTO_LANG_RULES")
     return rules
 
 
@@ -109,12 +189,58 @@ def format_auto_rules(rules: dict[str, str]) -> str:
     return ",".join(f"{k}:{v}" for k, v in rules.items())
 
 
+def normalize_provider(raw: Any, warnings: list[str] | None = None) -> str:
+    val = str(raw if raw is not None else "").strip().lower()
+    if not val:
+        return "offline"
+    if val in ALLOWED_PROVIDERS:
+        return val
+    if warnings is not None:
+        warnings.append("unsupported TRANSLATOR_PROVIDER; falling back to offline")
+    return "offline"
+
+
+def normalize_target_override(raw: Any, field_name: str, warnings: list[str] | None = None) -> str:
+    val = str(raw if raw is not None else "auto").strip().lower() or "auto"
+    if val == "auto" or LANG_CODE_RE.fullmatch(val):
+        return val
+    if warnings is not None:
+        warnings.append(f"invalid {field_name}; falling back to auto")
+    return "auto"
+
+
+def parse_safe_timeout(raw: Any, default: float = 3.5, warnings: list[str] | None = None) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = float(str(raw).strip())
+        if not math.isfinite(val) or not (0.2 <= val <= 60.0):
+            raise ValueError("timeout out of bounds")
+        return val
+    except (ValueError, TypeError):
+        if warnings is not None:
+            warnings.append(f"invalid TRANSLATE_TIMEOUT_SEC; falling back to {default}s")
+        return default
+
+
+def parse_safe_preview_limit(raw: Any, default: int = MAX_TEXT_SIZE, warnings: list[str] | None = None) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+        if not (16 <= val <= MAX_TEXT_SIZE):
+            raise ValueError("preview limit out of bounds")
+        return val
+    except (ValueError, TypeError):
+        if warnings is not None:
+            warnings.append("invalid ULAB_PREVIEW_MAX_BYTES; using 1048576")
+        return default
+
+
 def detect_language(text: str) -> str:
-    """Unicode script & lexical heuristic detector for ko, en, ja, zh, ru, es, fr, de."""
     cleaned = text.strip()
     if not cleaned:
         return "en"
-
     hangul = kana = cjk = cyrillic = latin = 0
     for ch in cleaned:
         code = ord(ch)
@@ -128,7 +254,6 @@ def detect_language(text: str) -> str:
             cyrillic += 1
         elif ("a" <= ch <= "z") or ("A" <= ch <= "Z") or (0x00C0 <= code <= 0x024F):
             latin += 1
-
     if hangul > 0 and hangul >= kana:
         return "ko"
     if kana > 0:
@@ -150,13 +275,14 @@ def detect_language(text: str) -> str:
 
 
 class OfflineDictionaryTranslator:
-    """Zero-network deterministic offline translator for air-gapped USB-only Raspberry Pi labs."""
+    """Zero-network deterministic offline translator. Never performs network I/O."""
 
     KO_TO_EN_PHRASES: dict[str, str] = {
         "안녕하세요": "Hello",
         "안녕": "Hi",
         "안녕, usb": "Hello, USB",
         "반갑습니다": "Nice to meet you",
+        "만나서 반갑습니다": "Nice to meet you",
         "감사합니다": "Thank you",
         "고맙습니다": "Thank you",
         "죄송합니다": "I am sorry",
@@ -220,13 +346,53 @@ class OfflineDictionaryTranslator:
         "はい": "네",
         "いいえ": "아니요",
         "わかりました": "알겠습니다",
+        "確認しました": "확인했습니다",
         "少々お待ちください": "잠시만 기다려 주세요",
         "テストメッセージです": "테스트 메시지입니다",
         "接続しました": "연결되었습니다",
+        "準備できました": "준비되었습니다",
         "よろしくお願いします": "잘 부탁드립니다",
     }
 
-    KO_TO_JA_PHRASES: dict[str, str] = {v: k for k, v in JA_TO_KO_PHRASES.items()}
+    KO_TO_JA_PHRASES: dict[str, str] = {
+        "안녕하세요": "こんにちは",
+        "좋은 아침입니다": "おはようございます",
+        "감사합니다": "ありがとうございます",
+        "고맙습니다": "ありがとうございます",
+        "고마워요": "ありがとう",
+        "죄송합니다": "すみません",
+        "네": "はい",
+        "아니요": "いいえ",
+        "알겠습니다": "わかりました",
+        "확인했습니다": "確認しました",
+        "잠시만 기다려 주세요": "少々お待ちください",
+        "테스트 메시지입니다": "テストメッセージです",
+        "연결되었습니다": "接続しました",
+        "준비되었습니다": "準備できました",
+        "잘 부탁드립니다": "よろしくお願いします",
+    }
+
+    EN_TO_JA_PHRASES: dict[str, str] = {
+        "hello": "こんにちは",
+        "hi": "こんにちは",
+        "good morning": "おはようございます",
+        "thank you": "ありがとうございます",
+        "thanks": "ありがとう",
+        "sorry": "すみません",
+        "i am sorry": "すみません",
+        "yes": "はい",
+        "no": "いいえ",
+        "ok": "わかりました",
+        "okay": "わかりました",
+        "confirmed": "確認しました",
+        "understood": "わかりました",
+        "please wait": "少々お待ちください",
+        "please wait a moment": "少々お待ちください",
+        "connected": "接続しました",
+        "this is a test message": "テストメッセージです",
+        "test message": "テストメッセージです",
+        "ready": "準備できました",
+    }
 
     ZH_TO_KO_PHRASES: dict[str, str] = {
         "你好": "안녕하세요",
@@ -329,6 +495,17 @@ class OfflineDictionaryTranslator:
                 return cls.EN_TO_KO_PHRASES[norm] + out_p
             return cls._en_tokens_to_ko(core) + punct
 
+        if pair == ("en", "ja"):
+            norm = re.sub(r"\s+", " ", core.lower())
+            if norm in cls.EN_TO_JA_PHRASES:
+                return cls.EN_TO_JA_PHRASES[norm] + ("？" if "?" in punct else ("！" if "!" in punct else ""))
+            ko_mid = cls.translate(core, "en", "ko")
+            if not ko_mid.startswith("["):
+                ja_out = cls.translate(ko_mid, "ko", "ja")
+                if not ja_out.startswith("["):
+                    return ja_out + punct
+            return f"[EN→JA 오프라인] {stripped}"
+
         if pair == ("ja", "ko"):
             norm = core.replace(" ", "")
             if norm in cls.JA_TO_KO_PHRASES:
@@ -344,6 +521,11 @@ class OfflineDictionaryTranslator:
             norm = re.sub(r"\s+", " ", core)
             if norm in cls.KO_TO_JA_PHRASES:
                 return cls.KO_TO_JA_PHRASES[norm] + punct
+            out = norm
+            for ko, jp in sorted(cls.KO_TO_JA_PHRASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+                out = out.replace(ko, jp)
+            if out != norm:
+                return out + punct
             return f"[KO→JA 오프라인] {stripped}"
 
         if pair == ("zh", "ko"):
@@ -414,50 +596,90 @@ class OfflineDictionaryTranslator:
 @dataclass
 class TranslationConfig:
     provider: str = "offline"
-    timeout_sec: float = 4.0
+    timeout_sec: float = 3.5
     allow_offline_fallback: bool = True
-    auto_lang_rules: dict[str, str] = field(default_factory=lambda: parse_auto_rules(""))
+    auto_lang_rules: dict[str, str] = field(default_factory=default_auto_rules)
     laptop_default_target_lang: str = "auto"
     phone_default_target_lang: str = "auto"
+    preview_max_bytes: int = MAX_TEXT_SIZE
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
     deepl_api_key: str = ""
     deepl_api_url: str = "https://api-free.deepl.com/v2/translate"
     google_api_key: str = ""
+    warnings: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.provider = normalize_provider(self.provider, self.warnings)
+        self.timeout_sec = parse_safe_timeout(self.timeout_sec, 3.5, self.warnings)
+        self.laptop_default_target_lang = normalize_target_override(
+            self.laptop_default_target_lang, "LAPTOP_DEFAULT_TARGET_LANG", self.warnings
+        )
+        self.phone_default_target_lang = normalize_target_override(
+            self.phone_default_target_lang, "PHONE_DEFAULT_TARGET_LANG", self.warnings
+        )
+        self.preview_max_bytes = parse_safe_preview_limit(self.preview_max_bytes, MAX_TEXT_SIZE, self.warnings)
 
     @classmethod
     def from_env(cls) -> "TranslationConfig":
         load_env_file()
-        # Default to 'auto' (uses external key if set -> keyless web -> instant offline fallback)
-        # Note: USB-only air-gapped Pi seamlessly falls back to offline within timeout.
+        warnings: list[str] = []
+        provider = normalize_provider(os.environ.get("TRANSLATOR_PROVIDER", "offline"), warnings)
+        timeout = parse_safe_timeout(os.environ.get("TRANSLATE_TIMEOUT_SEC"), 3.5, warnings)
+        raw_fb = os.environ.get("ALLOW_OFFLINE_FALLBACK", "true").strip().lower()
+        allow_fb = raw_fb not in ("0", "false", "no", "off")
+        rules = parse_auto_rules(
+            os.environ.get("AUTO_LANG_RULES", "ko:en,en:ko,ja:ko,zh:ko,default:ko"),
+            warnings,
+        )
+        laptop_dst = normalize_target_override(
+            os.environ.get("LAPTOP_DEFAULT_TARGET_LANG", "auto"),
+            "LAPTOP_DEFAULT_TARGET_LANG",
+            warnings,
+        )
+        phone_dst = normalize_target_override(
+            os.environ.get("PHONE_DEFAULT_TARGET_LANG", "auto"),
+            "PHONE_DEFAULT_TARGET_LANG",
+            warnings,
+        )
+        preview_max = parse_safe_preview_limit(os.environ.get("ULAB_PREVIEW_MAX_BYTES"), MAX_TEXT_SIZE, warnings)
         return cls(
-            provider=os.environ.get("TRANSLATOR_PROVIDER", "auto").strip().lower() or "auto",
-            timeout_sec=float(os.environ.get("TRANSLATE_TIMEOUT_SEC", "3.5")),
-            allow_offline_fallback=os.environ.get("ALLOW_OFFLINE_FALLBACK", "true").strip().lower()
-            in ("1", "true", "yes", "on"),
-            auto_lang_rules=parse_auto_rules(
-                os.environ.get("AUTO_LANG_RULES", "ko:en,en:ko,ja:ko,zh:ko,default:ko")
-            ),
-            laptop_default_target_lang=os.environ.get("LAPTOP_DEFAULT_TARGET_LANG", "auto").strip().lower() or "auto",
-            phone_default_target_lang=os.environ.get("PHONE_DEFAULT_TARGET_LANG", "auto").strip().lower() or "auto",
+            provider=provider,
+            timeout_sec=timeout,
+            allow_offline_fallback=allow_fb,
+            auto_lang_rules=rules,
+            laptop_default_target_lang=laptop_dst,
+            phone_default_target_lang=phone_dst,
+            preview_max_bytes=preview_max,
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
-            openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip(),
+            openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
             openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
             deepl_api_key=os.environ.get("DEEPL_API_KEY", "").strip(),
             deepl_api_url=os.environ.get("DEEPL_API_URL", "https://api-free.deepl.com/v2/translate").strip(),
             google_api_key=os.environ.get("GOOGLE_TRANSLATE_API_KEY", "").strip(),
+            warnings=warnings,
         )
 
     def to_public_dict(self) -> dict[str, Any]:
+        external = self.provider in EXTERNAL_PROVIDERS
         return {
             "provider": self.provider,
+            "allowed_providers": list(ALLOWED_PROVIDERS),
+            "external_transmission": external,
+            "transmission_scope": (
+                "평문(Mode 0)·HMAC(Mode 3) 패시브 관측 텍스트 원문과 대시보드 테스트 입력 원문이 외부 번역 서버로 전송됩니다."
+                if external
+                else "오프라인 로컬 전용 (외부 네트워크 전송 없음)"
+            ),
             "timeout_sec": self.timeout_sec,
             "allow_offline_fallback": self.allow_offline_fallback,
+            "preview_max_bytes": self.preview_max_bytes,
             "auto_lang_rules": dict(self.auto_lang_rules),
             "auto_lang_rules_str": format_auto_rules(self.auto_lang_rules),
             "laptop_default_target_lang": self.laptop_default_target_lang,
             "phone_default_target_lang": self.phone_default_target_lang,
+            "warnings": list(self.warnings),
             "configured_keys": {
                 "openai": bool(self.openai_api_key),
                 "deepl": bool(self.deepl_api_key),
@@ -479,34 +701,61 @@ class TranslationResult:
 
 
 class TranslatorService:
-    """Stdlib-only multi-backend translator supporting sync and non-blocking async execution."""
+    """Stdlib-only multi-backend translator. Default provider 'offline' performs zero network calls."""
 
     def __init__(self, config: TranslationConfig | None = None) -> None:
         self.config = config or TranslationConfig.from_env()
         self._lock = threading.Lock()
         self.custom_hook: Callable[[str, str, str], str] | None = None
 
-    def update_rules(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def update_rules(self, payload: dict[str, Any], *, require_consent_for_external: bool = False) -> dict[str, Any]:
         with self._lock:
+            warnings: list[str] = []
+            if "provider" in payload and payload["provider"] is not None:
+                requested = str(payload["provider"]).strip().lower()
+                next_provider = normalize_provider(requested, warnings)
+                if require_consent_for_external and next_provider in EXTERNAL_PROVIDERS:
+                    if payload.get("external_consent") is not True:
+                        raise ValueError("외부 번역 제공자를 사용하려면 원문 외부 전송 동의가 필요합니다.")
+                self.config.provider = next_provider
+
             rules = payload.get("auto_lang_rules")
             if isinstance(rules, str):
-                self.config.auto_lang_rules = parse_auto_rules(rules)
+                self.config.auto_lang_rules = parse_auto_rules(rules, warnings)
             elif isinstance(rules, dict):
                 merged = dict(self.config.auto_lang_rules)
                 for k, v in rules.items():
-                    if k and v:
-                        merged[str(k).strip().lower()] = str(v).strip().lower()
+                    sk = "default" if str(k).strip() == "*" else str(k).strip().lower()
+                    sv = str(v).strip().lower()
+                    if (sk == "default" or LANG_CODE_RE.fullmatch(sk)) and LANG_CODE_RE.fullmatch(sv):
+                        merged[sk] = sv
+                    else:
+                        warnings.append("ignored invalid language code in auto_lang_rules")
                 self.config.auto_lang_rules = merged
 
             for key in ("laptop_default_target_lang", "phone_default_target_lang"):
                 if payload.get(key) is not None:
-                    setattr(self.config, key, str(payload[key]).strip().lower() or "auto")
+                    setattr(
+                        self.config,
+                        key,
+                        normalize_target_override(payload[key], key.upper(), warnings),
+                    )
 
-            if payload.get("provider"):
-                p = str(payload["provider"]).strip().lower()
-                if p in ("auto", "offline", "google_free", "mymemory", "openai", "deepl", "google"):
-                    self.config.provider = p
+            self.config.warnings = warnings
             return self.config.to_public_dict()
+
+    def apply_config_snapshot(self, cfg: dict[str, Any]) -> None:
+        if not isinstance(cfg, dict):
+            return
+        self.update_rules(
+            {
+                "provider": cfg.get("provider"),
+                "auto_lang_rules": cfg.get("auto_lang_rules") or cfg.get("auto_lang_rules_str"),
+                "laptop_default_target_lang": cfg.get("laptop_default_target_lang"),
+                "phone_default_target_lang": cfg.get("phone_default_target_lang"),
+            },
+            require_consent_for_external=False,
+        )
 
     def resolve_languages(
         self,
@@ -554,12 +803,12 @@ class TranslatorService:
         if not text or not text.strip():
             return TranslationResult(
                 resolved_src, resolved_dst, detected, text, "passthrough",
-                round((time.perf_counter() - t0) * 1000, 2), "ok"
+                round((time.perf_counter() - t0) * 1000, 2), "ok",
             )
         if resolved_src == resolved_dst and self.custom_hook is None:
             return TranslationResult(
                 resolved_src, resolved_dst, detected, text, "same_lang",
-                round((time.perf_counter() - t0) * 1000, 2), "ok"
+                round((time.perf_counter() - t0) * 1000, 2), "ok",
             )
 
         try:
@@ -567,18 +816,20 @@ class TranslatorService:
                 out = self.custom_hook(text, resolved_src, resolved_dst)
                 return TranslationResult(
                     resolved_src, resolved_dst, detected, out, "custom_hook",
-                    round((time.perf_counter() - t0) * 1000, 2), "ok"
+                    round((time.perf_counter() - t0) * 1000, 2), "ok",
                 )
             out, used = self._dispatch(text, resolved_src, resolved_dst)
             return TranslationResult(
                 resolved_src, resolved_dst, detected, out, used,
-                round((time.perf_counter() - t0) * 1000, 2), "ok"
+                round((time.perf_counter() - t0) * 1000, 2), "ok",
             )
         except Exception as exc:
+            with self._lock:
+                prov = self.config.provider
             return TranslationResult(
-                resolved_src, resolved_dst, detected, text, self.config.provider,
+                resolved_src, resolved_dst, detected, text, prov,
                 round((time.perf_counter() - t0) * 1000, 2), "error",
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {exc}",
             )
 
     async def translate_async(
@@ -598,7 +849,10 @@ class TranslatorService:
         )
 
     def _dispatch(self, text: str, src: str, dst: str) -> tuple[str, str]:
-        mode = self.config.provider
+        with self._lock:
+            mode = normalize_provider(self.config.provider)
+            allow_fb = self.config.allow_offline_fallback
+
         if mode == "offline":
             return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
         if mode == "openai":
@@ -611,7 +865,7 @@ class TranslatorService:
             try:
                 return self._call_mymemory(text, src, dst), "mymemory"
             except Exception:
-                if self.config.allow_offline_fallback:
+                if allow_fb:
                     return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
                 raise
         if mode == "google_free":
@@ -621,38 +875,11 @@ class TranslatorService:
                 try:
                     return self._call_mymemory(text, src, dst), "mymemory"
                 except Exception:
-                    if self.config.allow_offline_fallback:
+                    if allow_fb:
                         return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
                     raise
 
-        # mode == "auto"
-        if self.config.openai_api_key:
-            try:
-                return self._call_openai(text, src, dst), "openai"
-            except Exception:
-                if not self.config.allow_offline_fallback:
-                    raise
-        if self.config.deepl_api_key:
-            try:
-                return self._call_deepl(text, src, dst), "deepl"
-            except Exception:
-                if not self.config.allow_offline_fallback:
-                    raise
-        if self.config.google_api_key:
-            try:
-                return self._call_google_cloud(text, src, dst), "google"
-            except Exception:
-                if not self.config.allow_offline_fallback:
-                    raise
-        try:
-            return self._call_google_free(text, src, dst), "google_free"
-        except Exception:
-            try:
-                return self._call_mymemory(text, src, dst), "mymemory"
-            except Exception:
-                if self.config.allow_offline_fallback:
-                    return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
-                raise
+        return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
 
     def _http_json(
         self,
@@ -674,7 +901,8 @@ class TranslatorService:
             return json.loads(resp.read().decode("utf-8"))
 
     def _call_mymemory(self, text: str, src: str, dst: str) -> str:
-        qs = urllib.parse.urlencode({"q": text, "langpair": f"{src}|{dst}"})
+        sample, _ = truncate_utf8_clean(text, 1800)
+        qs = urllib.parse.urlencode({"q": sample, "langpair": f"{src}|{dst}"})
         payload = self._http_json(
             f"https://api.mymemory.translated.net/get?{qs}",
             timeout=min(3.0, self.config.timeout_sec),
@@ -687,10 +915,11 @@ class TranslatorService:
         return result
 
     def _call_google_free(self, text: str, src: str, dst: str) -> str:
-        qs = urllib.parse.urlencode({"client": "gtx", "sl": src, "tl": dst, "dt": "t", "q": text})
+        sample, _ = truncate_utf8_clean(text, 4000)
+        qs = urllib.parse.urlencode({"client": "gtx", "sl": src, "tl": dst, "dt": "t", "q": sample})
         payload = self._http_json(
             f"https://translate.googleapis.com/translate_a/single?{qs}",
-            timeout=min(2.2, self.config.timeout_sec),
+            timeout=min(2.5, self.config.timeout_sec),
         )
         if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
             raise ValueError("unexpected google_free payload")
@@ -753,13 +982,14 @@ class TranslatorService:
 
 
 class EchoLoopGuard:
-    """Thread-safe msg_id LRU+TTL cache and sender/flag checks preventing echo re-translation."""
+    """Thread-safe msg_id LRU+TTL cache with plaintext scrubbing tombstones on clear."""
 
     def __init__(self, max_size: int = 2048, ttl_sec: float = 3600.0) -> None:
         self.max_size = max(128, max_size)
         self.ttl_sec = max(10.0, ttl_sec)
         self._lock = threading.Lock()
-        self._completed: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        # Value is (monotonic_ts, dict_or_None_if_tombstoned)
+        self._completed: OrderedDict[str, tuple[float, dict[str, Any] | None]] = OrderedDict()
         self._in_flight: set[str] = set()
         self.blocked_total: int = 0
         self.blocked_reasons: dict[str, int] = {}
@@ -786,7 +1016,7 @@ class EchoLoopGuard:
         with self._lock:
             self._prune()
             ev = str(payload.get("event") or payload.get("type") or "").strip().lower()
-            if ev in ("translated_message", "loop_blocked", "system", "pong"):
+            if ev in ("translated_message", "loop_blocked", "system", "pong", "cleared", "resync"):
                 self._block("server_event_echo")
                 return False, "server_event_echo", None
             if payload.get("is_translated") is True:
@@ -798,7 +1028,11 @@ class EchoLoopGuard:
                 return False, "translated_text_present", None
 
             raw_sender = payload.get("sender")
-            sender = bound_role if (raw_sender is None and bound_role in ("laptop", "phone")) else str(raw_sender or "").strip().lower()
+            sender = (
+                bound_role
+                if (raw_sender is None and bound_role in ("laptop", "phone"))
+                else str(raw_sender or "").strip().lower()
+            )
             if sender not in ("laptop", "phone"):
                 return False, "invalid_sender", None
             if bound_role in ("laptop", "phone") and sender != bound_role:
@@ -816,7 +1050,7 @@ class EchoLoopGuard:
                 _, record = self._completed[msg_id]
                 self._completed.move_to_end(msg_id)
                 self._block("duplicate_msg_id")
-                return False, "duplicate_msg_id", dict(record)
+                return False, "duplicate_msg_id", (dict(record) if record is not None else None)
             if msg_id in self._in_flight:
                 self._block("inflight_duplicate_msg_id")
                 return False, "inflight_duplicate_msg_id", None
@@ -828,11 +1062,25 @@ class EchoLoopGuard:
         with self._lock:
             return msg_id in self._completed or msg_id in self._in_flight
 
-    def commit(self, msg_id: str, record: dict[str, Any]) -> None:
+    def commit(self, msg_id: str, record: dict[str, Any] | None) -> None:
         with self._lock:
             self._in_flight.discard(msg_id)
-            self._completed[msg_id] = (time.monotonic(), dict(record))
+            self._completed[msg_id] = (time.monotonic(), dict(record) if record is not None else None)
             self._completed.move_to_end(msg_id)
+            while len(self._completed) > self.max_size:
+                self._completed.popitem(last=False)
+
+    def scrub_plaintext(self, extra_ids: list[str] | None = None) -> None:
+        """Replace all cached message payloads with empty tombstones so deleted text never lingers in RAM."""
+        now = time.monotonic()
+        with self._lock:
+            for mid in list(self._completed.keys()):
+                ts, _ = self._completed[mid]
+                self._completed[mid] = (ts, None)
+            for mid in extra_ids or []:
+                if mid:
+                    self._completed[mid] = (now, None)
+                    self._completed.move_to_end(mid)
             while len(self._completed) > self.max_size:
                 self._completed.popitem(last=False)
 
@@ -849,6 +1097,66 @@ class EchoLoopGuard:
             }
 
 
+def _assert_scalar_str(value: str) -> None:
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValueError("invalid Unicode surrogate")
+
+
+def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        _assert_scalar_str(key)
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        if isinstance(value, str):
+            _assert_scalar_str(value)
+        elif type(value) is not int:
+            raise ValueError("JSON member must be string or unsigned integer")
+        result[key] = value
+    return result
+
+
+def _strict_json_uint(token: str) -> int:
+    if not re.fullmatch(r"0|[1-9][0-9]{0,19}", token):
+        raise ValueError("invalid unsigned JSON integer")
+    val = int(token)
+    if val > UINT64_MAX:
+        raise ValueError("unsigned JSON integer overflow")
+    return val
+
+
+def _reject_json_float(_token: str) -> int:
+    raise ValueError("fractional, exponent, or non-finite JSON number rejected")
+
+
+def _validate_safe_filename(name: str) -> None:
+    raw = name.encode("utf-8")
+    if not (1 <= len(raw) <= 255) or name in (".", ".."):
+        raise ValueError("invalid filename length")
+    if name.endswith((" ", ".")) or WINDOWS_DEVICE_RE.fullmatch(name.split(".", 1)[0].rstrip(" ")):
+        raise ValueError("unsafe filename")
+    if any(ch in '<>:"/\\|?*' or unicodedata.category(ch) == "Cc" for ch in name):
+        raise ValueError("unsafe filename characters")
+
+
+def decode_ulab_json(raw: bytes, expected_types: dict[str, type]) -> dict[str, Any]:
+    if len(raw) > MAX_JSON_SIZE or raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("invalid JSON length or BOM")
+    text = raw.decode("utf-8")
+    body = json.loads(
+        text,
+        object_pairs_hook=_strict_json_object,
+        parse_int=_strict_json_uint,
+        parse_float=_reject_json_float,
+        parse_constant=_reject_json_float,
+    )
+    if not isinstance(body, dict) or body.keys() != expected_types.keys():
+        raise ValueError("unexpected JSON schema")
+    if any(type(body[k]) is not t for k, t in expected_types.items()):
+        raise ValueError("unexpected JSON member types")
+    return body
+
+
 @dataclass
 class _WireItem:
     item_id: str
@@ -858,29 +1166,37 @@ class _WireItem:
     meta_seen: bool = False
     chunks: int = 0
     data_bytes: int = 0
-    truncated: bool = False
     sha: Any = field(default_factory=hashlib.sha256)
     text_buf: bytearray = field(default_factory=bytearray)
 
 
 @dataclass
 class _DirectionState:
-    direction: str  # "c2s" (Windows/laptop -> iPhone/phone) or "s2c" (iPhone/phone -> Windows/laptop)
+    direction: str
     buf: bytearray = field(default_factory=bytearray)
     app_phase: bool = False
     ch_seen: bool = False
     opaque: bool = False
+    next_seq: int = 0
+    cumulative_body_bytes: int = 0
+    seen_ids: set[str] = field(default_factory=set)
     active: _WireItem | None = None
 
 
 class UlabStreamTap:
     """
-    Passive, bounded ULAB v1 wire parser for Relay.pump().
-    Never mutates or delays forwarded TCP bytes. Non-ULAB streams immediately turn opaque.
+    Passive, strict ULAB v1 wire observer for Relay.pump().
+    Enforces ULAB v1 header/sequence/META/DATA/END rules without delaying wire bytes.
     """
 
-    def __init__(self, on_observation: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        on_observation: Callable[[dict[str, Any]], None],
+        *,
+        preview_max_bytes: int = MAX_TEXT_SIZE,
+    ) -> None:
         self.on_observation = on_observation
+        self.preview_max_bytes = max(16, min(MAX_TEXT_SIZE, preview_max_bytes))
         self._dirs: dict[str, _DirectionState] = {
             "c2s": _DirectionState("c2s"),
             "s2c": _DirectionState("s2c"),
@@ -891,17 +1207,19 @@ class UlabStreamTap:
         if state is None or state.opaque or not data:
             return
         state.buf.extend(data)
-        if len(state.buf) > MAX_RECORD_LEN + 128:
-            state.opaque = True
-            state.buf.clear()
-            state.active = None
+        if len(state.buf) > MAX_RECORD_LEN + 256:
+            self._invalidate(state)
             return
         try:
             self._drain(state)
         except Exception:
-            state.opaque = True
-            state.buf.clear()
-            state.active = None
+            self._invalidate(state)
+
+    @staticmethod
+    def _invalidate(state: _DirectionState) -> None:
+        state.opaque = True
+        state.buf.clear()
+        state.active = None
 
     def _drain(self, state: _DirectionState) -> None:
         buf = state.buf
@@ -910,8 +1228,7 @@ class UlabStreamTap:
                 if len(buf) < 4:
                     return
                 if bytes(buf[:4]) != b"ULAB":
-                    state.opaque = True
-                    buf.clear()
+                    self._invalidate(state)
                     return
                 if len(buf) < 9:
                     return
@@ -921,9 +1238,15 @@ class UlabStreamTap:
                     if len(buf) < 11:
                         return
                     plen = struct.unpack(">H", buf[9:11])[0]
-                    if typ < 1 or typ > 6 or (typ <= 4 and not (1 <= plen <= 512)) or (typ >= 5 and plen != 32):
-                        state.opaque = True
-                        buf.clear()
+                    expected_dir = "c2s" if (typ % 2 == 1) else "s2c"
+                    if (
+                        typ < 1
+                        or typ > 6
+                        or state.direction != expected_dir
+                        or (typ <= 4 and not (1 <= plen <= 512))
+                        or (typ >= 5 and plen != 32)
+                    ):
+                        self._invalidate(state)
                         return
                     if len(buf) < 11 + plen:
                         return
@@ -948,42 +1271,56 @@ class UlabStreamTap:
                         del buf[:73]
                         state.app_phase = True
                         continue
-                state.opaque = True
-                buf.clear()
+                self._invalidate(state)
                 return
 
-            # Application frame phase
             if len(buf) < 4:
                 return
             length = struct.unpack(">I", buf[:4])[0]
             if length < 72 or length > MAX_RECORD_LEN:
-                state.opaque = True
-                buf.clear()
+                self._invalidate(state)
                 return
             if len(buf) < 44:
                 return
+
             version = buf[4]
             frame_type = buf[5]
             mode = buf[6]
             flags = buf[7]
+            seq = struct.unpack(">Q", buf[8:16])[0]
+            item_id = bytes(buf[16:32]).hex()
+            chunk_index = struct.unpack(">Q", buf[32:40])[0]
             body_len = struct.unpack(">I", buf[40:44])[0]
             control = frame_type == 1 or frame_type >= 5
             overhead = 32 if (control or mode == 3) else (0 if mode == 0 else 16)
+            zero_item = item_id == ZERO_ID_HEX
+
             if (
                 version != 1
                 or frame_type not in (1, 2, 3, 4, 5, 6, 7)
                 or mode not in MODE_NAMES
                 or flags != 0
+                or seq != state.next_seq
+                or seq > MAX_SEQUENCE
+                or (zero_item != (frame_type in (6, 7)))
+                or (frame_type in (6, 7) and mode != 0)
+                or ((control or frame_type == 2) and chunk_index != 0)
+                or (frame_type == 3 and not (1 <= body_len <= CHUNK_SIZE))
+                or (frame_type != 3 and body_len > MAX_JSON_SIZE)
                 or length != 72 + body_len + overhead
             ):
-                state.opaque = True
-                buf.clear()
+                self._invalidate(state)
                 return
+
             if len(buf) < 4 + length:
                 return
 
-            item_id = bytes(buf[16:32]).hex()
-            chunk_index = struct.unpack(">Q", buf[32:40])[0]
+            state.cumulative_body_bytes += body_len
+            if state.cumulative_body_bytes > MAX_BODY_BYTES:
+                self._invalidate(state)
+                return
+            state.next_seq += 1
+
             body = bytes(buf[76 : 76 + body_len])
             del buf[: 4 + length]
             self._handle_frame(state, frame_type, mode, item_id, chunk_index, body_len, body)
@@ -998,31 +1335,61 @@ class UlabStreamTap:
         body_len: int,
         body: bytes,
     ) -> None:
-        if frame_type in (5, 7):  # ACK, DRAIN
+        if frame_type == 5:  # ACK (always control-authenticated plaintext JSON)
+            ack = decode_ulab_json(body, {"stage": str})
+            if ack["stage"] not in ("ready", "complete"):
+                raise ValueError("invalid ACK stage")
             return
-        if frame_type == 6:  # ERROR
-            state.active = None
+
+        if frame_type == 7:  # DRAIN
+            drain = decode_ulab_json(body, {"stage": str})
+            if drain["stage"] not in ("request", "ready"):
+                raise ValueError("invalid DRAIN stage")
             return
+
+        if frame_type == 6:  # ERROR closes session observation
+            err = decode_ulab_json(body, {"code": str})
+            if err["code"] != "protocol_error":
+                raise ValueError("invalid ERROR code")
+            self._invalidate(state)
+            return
+
         if frame_type == 1:  # OPEN
-            meta = json.loads(body.decode("utf-8"))
-            if not isinstance(meta, dict) or meta.get("mode") != mode:
-                raise ValueError("invalid OPEN")
+            opened = decode_ulab_json(body, {"mode": int})
+            if (
+                state.active is not None
+                or item_id in state.seen_ids
+                or len(state.seen_ids) >= MAX_ITEM_IDS
+                or opened["mode"] != mode
+            ):
+                raise ValueError("invalid OPEN state or repeated item ID")
+            state.seen_ids.add(item_id)
             state.active = _WireItem(item_id=item_id, mode=mode)
             return
 
         item = state.active
         if item is None or item.item_id != item_id or item.mode != mode:
-            return
+            raise ValueError("frame does not match active OPEN item")
 
         sender = "laptop" if state.direction == "c2s" else "phone"
 
-        if mode in (1, 2):
+        if mode in (1, 2):  # Encrypted META / DATA / END
             if frame_type == 2:
+                if item.meta_seen or body_len == 0:
+                    raise ValueError("invalid encrypted META")
                 item.meta_seen = True
-            elif frame_type == 3 and item.meta_seen and chunk_index == item.chunks:
+                return
+            if not item.meta_seen:
+                raise ValueError("missing encrypted META")
+            if frame_type == 3:
+                if chunk_index != item.chunks:
+                    raise ValueError("encrypted DATA chunk index mismatch")
                 item.chunks += 1
                 item.data_bytes += body_len
-            elif frame_type == 4 and item.meta_seen:
+                return
+            if frame_type == 4:
+                if chunk_index != item.chunks or body_len == 0:
+                    raise ValueError("encrypted END chunk index mismatch")
                 state.active = None
                 self.on_observation(
                     {
@@ -1039,45 +1406,83 @@ class UlabStreamTap:
 
         # Visible modes: 0 (PLAINTEXT) and 3 (HMACSHA256)
         if frame_type == 2:  # META
-            meta = json.loads(body.decode("utf-8"))
-            item.kind = str(meta.get("kind") or "")
-            item.expected_size = int(meta.get("size") or 0)
+            if item.meta_seen:
+                raise ValueError("duplicate META")
+            meta = decode_ulab_json(
+                body,
+                {"kind": str, "name": str, "media_type": str, "size": int, "chunk_size": int},
+            )
+            if meta["chunk_size"] != CHUNK_SIZE:
+                raise ValueError("invalid chunk_size")
+            kind = meta["kind"]
+            name = meta["name"]
+            media_type = meta["media_type"]
+            size = meta["size"]
+            if kind == "text":
+                if name != "" or media_type != TEXT_MEDIA_TYPE or size > MAX_TEXT_SIZE:
+                    raise ValueError("invalid text META")
+            elif kind in ("image", "file"):
+                _validate_safe_filename(name)
+                if size > MAX_FILE_SIZE or not (1 <= len(media_type) <= 127):
+                    raise ValueError("invalid file/image META size or media_type")
+                if not all(" " <= ch <= "~" for ch in media_type):
+                    raise ValueError("non-ASCII media_type")
+                if kind == "image" and not media_type.startswith("image/"):
+                    raise ValueError("invalid image media_type")
+            else:
+                raise ValueError("unknown META kind")
+            item.kind = kind
+            item.expected_size = size
             item.meta_seen = True
             return
 
-        if frame_type == 3 and item.meta_seen and chunk_index == item.chunks:  # DATA
+        if not item.meta_seen or item.expected_size is None:
+            raise ValueError("DATA or END before META")
+
+        if frame_type == 3:  # DATA
+            remaining = item.expected_size - item.data_bytes
+            expected_chunk = min(CHUNK_SIZE, remaining)
+            if remaining <= 0 or chunk_index != item.chunks or len(body) != expected_chunk:
+                raise ValueError("DATA chunk index or expected size mismatch")
             item.chunks += 1
             item.data_bytes += len(body)
+            item.sha.update(body)
             if item.kind == "text":
-                item.sha.update(body)
-                remaining = MAX_TRANSLATE_TEXT_BYTES - len(item.text_buf)
-                if remaining > 0:
-                    item.text_buf.extend(body[:remaining])
-                if len(body) > remaining:
-                    item.truncated = True
+                item.text_buf.extend(body)
             return
 
-        if frame_type == 4 and item.meta_seen:  # END
+        if frame_type == 4:  # END
+            end_obj = decode_ulab_json(body, {"bytes": int, "chunks": int, "sha256": str})
+            expected_chunks = 0 if item.expected_size == 0 else (item.expected_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+            digest = item.sha.hexdigest()
+            if (
+                chunk_index != item.chunks
+                or item.chunks != expected_chunks
+                or item.data_bytes != item.expected_size
+                or end_obj["bytes"] != item.expected_size
+                or end_obj["chunks"] != expected_chunks
+                or not LOWERCASE_SHA256.fullmatch(end_obj["sha256"])
+                or end_obj["sha256"] != digest
+            ):
+                raise ValueError("END digest, byte count, or chunk count mismatch")
+
             state.active = None
             if item.kind != "text":
                 return
-            end_obj = json.loads(body.decode("utf-8"))
-            if (
-                end_obj.get("bytes") != item.data_bytes
-                or end_obj.get("chunks") != item.chunks
-                or end_obj.get("sha256") != item.sha.hexdigest()
-            ):
-                return
-            text_val = item.text_buf.decode("utf-8", errors="replace")
-            if item.truncated:
-                text_val += " …"
+
+            full_text = bytes(item.text_buf).decode("utf-8")
+            _assert_scalar_str(full_text)
+            preview_text, was_truncated = truncate_utf8_clean(full_text, self.preview_max_bytes)
+
             self.on_observation(
                 {
                     "kind": "visible_text",
                     "msg_id": item_id,
                     "sender": sender,
                     "wire_mode": MODE_NAMES[mode],
-                    "text": text_val,
+                    "text": preview_text,
+                    "truncated": was_truncated,
+                    "original_bytes": item.expected_size,
                     "timestamp": utc_now(),
                 }
             )
@@ -1085,8 +1490,8 @@ class UlabStreamTap:
 
 class TranslationHub:
     """
-    Manages history, deduplication, optional atomic JSON export (/run/ulab-relay/translations.json),
-    and Server-Sent Events (SSE) live subscribers for the Pi touchscreen/browser UI.
+    Thread-safe translation state, serialized private file export, tombstone clear,
+    and SSE subscriber broadcaster with explicit resync-close on queue overflow.
     """
 
     def __init__(
@@ -1099,13 +1504,21 @@ class TranslationHub:
     ) -> None:
         self.service = service or TranslatorService()
         self.guard = guard or EchoLoopGuard()
+        self.history_limit = max(20, history_limit)
         self.export_path = export_path
         self._lock = threading.Lock()
-        self._history: deque[dict[str, Any]] = deque(maxlen=max(20, history_limit))
+        self._export_lock = threading.Lock()
+        self._history: deque[dict[str, Any]] = deque(maxlen=self.history_limit)
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
+        self._cleared_revision: int = 0
+        self._last_ingested_clear_rev: int = -1
         self.total_translated: int = 0
         self.total_encrypted_observed: int = 0
         self.total_errors: int = 0
+        # Optional test hook to inject delay inside _write_export_locked while verifying serialization
+        self._export_write_hook: Callable[[], None] | None = None
+        if self.export_path is not None:
+            ensure_private_dir(self.export_path.parent)
 
     def subscribe(self) -> queue.Queue[dict[str, Any]]:
         q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
@@ -1117,40 +1530,78 @@ class TranslationHub:
         with self._lock:
             self._subscribers.discard(q)
 
-    def _notify_and_export(self, record: dict[str, Any]) -> None:
-        with self._lock:
-            self._history.append(record)
-            dead: list[queue.Queue[dict[str, Any]]] = []
-            for sub in self._subscribers:
-                try:
-                    sub.put_nowait(record)
-                except queue.Full:
-                    dead.append(sub)
-            for d in dead:
-                self._subscribers.discard(d)
-            snapshot_items = list(self._history)
-
-        if self.export_path is not None:
+    def _broadcast_event_locked(self, event_obj: dict[str, Any]) -> None:
+        overflowed: list[queue.Queue[dict[str, Any]]] = []
+        for sub in self._subscribers:
             try:
-                tmp = self.export_path.with_suffix(".tmp")
-                tmp.write_text(
-                    json.dumps({"updated_utc": utc_now(), "items": snapshot_items}, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                tmp.chmod(0o644)
-                os.replace(tmp, self.export_path)
-            except OSError:
-                pass
+                sub.put_nowait(event_obj)
+            except queue.Full:
+                overflowed.append(sub)
+        for sub in overflowed:
+            self._subscribers.discard(sub)
+            with suppress(queue.Empty):
+                while True:
+                    sub.get_nowait()
+            with suppress(queue.Full):
+                sub.put_nowait({"event": "resync_close"})
+
+    def _write_export_locked(self) -> None:
+        if self.export_path is None:
+            return
+        with self._lock:
+            snapshot_items = list(self._history)
+            clear_rev = self._cleared_revision
+        cfg_dict = self.service.config.to_public_dict()
+        payload = {
+            "updated_utc": utc_now(),
+            "cleared_revision": clear_rev,
+            "config": cfg_dict,
+            "items": snapshot_items,
+        }
+        try:
+            ensure_private_dir(self.export_path.parent)
+            tmp = self.export_path.parent / f".{self.export_path.name}.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+            apply_private_permissions(tmp, is_socket=False)
+            if self._export_write_hook is not None:
+                self._export_write_hook()
+            os.replace(tmp, self.export_path)
+            apply_private_permissions(self.export_path, is_socket=False)
+        except OSError:
+            pass
+
+    def export_state(self) -> None:
+        with self._export_lock:
+            self._write_export_locked()
+
+    def _append_and_export(self, record: dict[str, Any]) -> None:
+        with self._export_lock:
+            with self._lock:
+                self._history.append(record)
+                self._broadcast_event_locked(record)
+            self._write_export_locked()
 
     def ingest_relay_file(self, path: Path) -> int:
-        """Import newly observed ULAB wire records from relay's translations.json without re-looping."""
         if not path.is_file():
             return 0
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return 0
-        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return 0
+
+        relay_cfg = payload.get("config")
+        if isinstance(relay_cfg, dict):
+            self.service.apply_config_snapshot(relay_cfg)
+
+        clear_rev = payload.get("cleared_revision")
+        if isinstance(clear_rev, int) and clear_rev > self._last_ingested_clear_rev:
+            if self._last_ingested_clear_rev >= 0:
+                self.clear_history()
+            self._last_ingested_clear_rev = clear_rev
+
+        items = payload.get("items")
         if not isinstance(items, list):
             return 0
         added = 0
@@ -1168,7 +1619,7 @@ class TranslationHub:
                     self.total_translated += 1
                     if rec.get("status") == "error":
                         self.total_errors += 1
-            self._notify_and_export(rec)
+            self._append_and_export(rec)
             added += 1
         return added
 
@@ -1196,6 +1647,11 @@ class TranslationHub:
             "latency_ms": 0.0,
             "provider": "wire_encrypted",
             "wire_mode": wire_mode,
+            "origin": "passive_wire",
+            "authentication": "unverified",
+            "content_authenticity": "aead_encrypted",
+            "truncated": False,
+            "original_bytes": data_bytes,
             "status": "encrypted",
             "error": None,
             "is_translated": True,
@@ -1205,7 +1661,7 @@ class TranslationHub:
         self.guard.commit(msg_id, record)
         with self._lock:
             self.total_encrypted_observed += 1
-        self._notify_and_export(record)
+        self._append_and_export(record)
         return record
 
     def submit_sync(
@@ -1214,6 +1670,8 @@ class TranslationHub:
         *,
         bound_role: str = "dashboard",
         wire_mode: str = "DIRECT",
+        origin: str = "dashboard_input",
+        allow_empty: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         allowed, reason_or_id, cached = self.guard.inspect_and_claim(payload, bound_role=bound_role)
         if not allowed:
@@ -1223,8 +1681,8 @@ class TranslationHub:
                 return False, dup
             raise ValueError(f"echo_or_duplicate_blocked:{reason_or_id}")
 
-        text_val = str(payload.get("text") or "")
-        if not text_val.strip():
+        text_val = str(payload.get("text") if payload.get("text") is not None else "")
+        if not allow_empty and not text_val.strip():
             self.guard.release(reason_or_id)
             raise ValueError("empty_text")
 
@@ -1236,6 +1694,17 @@ class TranslationHub:
         src_lang = str(payload.get("source_lang") or "auto").strip() or "auto"
         dst_lang = str(payload.get("target_lang") or "auto").strip() or "auto"
         ts = str(payload.get("timestamp") or "").strip() or utc_now()
+        effective_mode = str(payload.get("wire_mode") or wire_mode)
+        effective_origin = str(payload.get("origin") or origin)
+        was_truncated = bool(payload.get("truncated", False))
+        orig_bytes = int(payload.get("original_bytes", len(text_val.encode("utf-8"))))
+
+        if effective_mode == "PLAINTEXT":
+            authenticity = "unauthenticated"
+        elif effective_mode == "HMACSHA256":
+            authenticity = "hmac_unverified_by_relay"
+        else:
+            authenticity = "local_input"
 
         try:
             res = self.service.translate_sync(
@@ -1256,7 +1725,12 @@ class TranslationHub:
                 "timestamp": ts,
                 "latency_ms": res.latency_ms,
                 "provider": res.provider,
-                "wire_mode": str(payload.get("wire_mode") or wire_mode),
+                "wire_mode": effective_mode,
+                "origin": effective_origin,
+                "authentication": "unverified" if effective_origin == "passive_wire" else "local",
+                "content_authenticity": authenticity,
+                "truncated": was_truncated,
+                "original_bytes": orig_bytes,
                 "status": res.status,
                 "error": res.error,
                 "is_translated": True,
@@ -1268,7 +1742,7 @@ class TranslationHub:
                 self.total_translated += 1
                 if res.status == "error":
                     self.total_errors += 1
-            self._notify_and_export(record)
+            self._append_and_export(record)
             return True, record
         except Exception:
             self.guard.release(reason_or_id)
@@ -1280,30 +1754,187 @@ class TranslationHub:
         *,
         bound_role: str = "dashboard",
         wire_mode: str = "DIRECT",
+        origin: str = "dashboard_input",
+        allow_empty: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         return await asyncio.to_thread(
             self.submit_sync,
             payload,
             bound_role=bound_role,
             wire_mode=wire_mode,
+            origin=origin,
+            allow_empty=allow_empty,
         )
 
-    def clear_history(self) -> None:
-        with self._lock:
-            self._history.clear()
+    def clear_history(self) -> int:
+        with self._export_lock:
+            with self._lock:
+                existing_ids = [str(item.get("msg_id") or "") for item in self._history]
+                self._history.clear()
+                self._cleared_revision += 1
+                rev = self._cleared_revision
+                self._broadcast_event_locked({"event": "cleared", "cleared_revision": rev})
+            self.guard.scrub_plaintext(existing_ids)
+            self._write_export_locked()
+            return rev
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             items = list(self._history)
+            clear_rev = self._cleared_revision
             stats = {
                 "total_translated": self.total_translated,
                 "total_encrypted_observed": self.total_encrypted_observed,
                 "total_errors": self.total_errors,
                 "history_count": len(items),
+                "history_limit": self.history_limit,
             }
         return {
+            "cleared_revision": clear_rev,
             "items": items,
             "stats": stats,
             "loop_guard": self.guard.stats(),
             "config": self.service.config.to_public_dict(),
         }
+
+
+class RelayControlServer:
+    """
+    Local control IPC for Relay <-> Dashboard synchronization (rules, clear, status).
+    Uses AF_UNIX (0660 private dir) on POSIX, or authenticated loopback TCP on Windows.
+    """
+
+    def __init__(self, hub: TranslationHub, base_dir: Path) -> None:
+        self.hub = hub
+        self.base_dir = base_dir
+        self.sock_path = base_dir / "control.sock"
+        self.tcp_meta_path = base_dir / "control.json"
+        self._secret = secrets.token_urlsafe(32)
+        self._server: asyncio.AbstractServer | None = None
+        self._ready = asyncio.Event()
+
+    async def start(self) -> None:
+        if self._server is not None:
+            self._ready.set()
+            return
+        ensure_private_dir(self.base_dir)
+        if hasattr(socket, "AF_UNIX") and os.name == "posix":
+            with suppress(OSError):
+                self.sock_path.unlink(missing_ok=True)
+            self._server = await asyncio.start_unix_server(self._handle_client, path=str(self.sock_path))
+            apply_private_permissions(self.sock_path, is_socket=True)
+        else:
+            self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+            port = self._server.sockets[0].getsockname()[1]
+            tmp = self.base_dir / f".control.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(json.dumps({"port": port, "secret": self._secret}), encoding="utf-8")
+            apply_private_permissions(tmp, is_socket=False)
+            os.replace(tmp, self.tcp_meta_path)
+            apply_private_permissions(self.tcp_meta_path, is_socket=False)
+        self.hub.export_state()
+        self._ready.set()
+
+    async def wait_ready(self) -> None:
+        await self._ready.wait()
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            with suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+        with suppress(OSError):
+            self.sock_path.unlink(missing_ok=True)
+        with suppress(OSError):
+            self.tcp_meta_path.unlink(missing_ok=True)
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.readline(), 4.0)
+            if not raw or len(raw) > 8192:
+                raise ValueError("invalid control request length")
+            req = json.loads(raw.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("invalid control request")
+            if not (hasattr(socket, "AF_UNIX") and os.name == "posix"):
+                if not secrets.compare_digest(str(req.get("secret") or ""), self._secret):
+                    raise ValueError("unauthorized control request")
+
+            action = req.get("action")
+            if action == "status":
+                val: Any = self.hub.snapshot()
+            elif action == "rules":
+                payload = req.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid rules payload")
+                val = await asyncio.to_thread(
+                    self.hub.service.update_rules,
+                    payload,
+                    require_consent_for_external=bool(req.get("require_consent", False)),
+                )
+                await asyncio.to_thread(self.hub.export_state)
+            elif action == "clear":
+                rev = await asyncio.to_thread(self.hub.clear_history)
+                val = {"cleared_revision": rev}
+            else:
+                raise ValueError("unsupported control action")
+            reply = {"ok": True, "value": val}
+        except Exception as exc:
+            reply = {"ok": False, "error": str(exc)[:180]}
+        with suppress(Exception):
+            writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+            await asyncio.wait_for(writer.drain(), 2.0)
+        writer.close()
+        with suppress(Exception):
+            await writer.wait_closed()
+
+
+def relay_control_request(translations_path: Path, request_obj: dict[str, Any], timeout: float = 3.0) -> Any | None:
+    """
+    Send a synchronous control request from dashboard.py to the running Relay process.
+    Returns None if the relay control endpoint is not active; raises ValueError on explicit rejection.
+    """
+    base_dir = translations_path.parent
+    sock_path = base_dir / "control.sock"
+    tcp_meta_path = base_dir / "control.json"
+
+    deadline = time.monotonic() + min(0.45, timeout)
+    while True:
+        if hasattr(socket, "AF_UNIX") and os.name == "posix" and sock_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(timeout)
+                    sock.connect(str(sock_path))
+                    sock.sendall((json.dumps(request_obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                    with sock.makefile("rb") as fp:
+                        line = fp.readline(256 * 1024)
+                if not line:
+                    return None
+                res = json.loads(line.decode("utf-8"))
+                if not res.get("ok"):
+                    raise ValueError(str(res.get("error") or "relay control error"))
+                return res.get("value")
+            except OSError:
+                return None
+
+        if tcp_meta_path.is_file():
+            try:
+                meta = json.loads(tcp_meta_path.read_text(encoding="utf-8"))
+                port = int(meta["port"])
+                payload = {**request_obj, "secret": str(meta["secret"])}
+                with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+                    sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                    with sock.makefile("rb") as fp:
+                        line = fp.readline(256 * 1024)
+                if not line:
+                    return None
+                res = json.loads(line.decode("utf-8"))
+                if not res.get("ok"):
+                    raise ValueError(str(res.get("error") or "relay control error"))
+                return res.get("value")
+            except OSError:
+                return None
+
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.03)

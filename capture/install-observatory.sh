@@ -11,12 +11,13 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y --no-install-recommends tshark wireshark fonts-noto-cjk acl
 getent passwd ulab-capture >/dev/null || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ulab-capture
-install -d -m 0755 /opt/ulab/{capture,dissectors} /etc/systemd/system/ulab-capture.service.d
+install -d -m 0755 /opt/ulab/{capture,dissectors} /etc/systemd/system/ulab-capture.service.d /etc/systemd/system/ulab-relay.service.d
 install -m 0644 "$repo/capture/ulab_capture.py" /opt/ulab/capture/
 install -m 0644 "$repo/apps/raspberrypi/"{dashboard.py,dashboard.html,translator.py} /opt/ulab/
 install -m 0644 "$repo/dissectors/ulab.lua" /opt/ulab/dissectors/
 install -m 0644 "$repo/capture/ulab-capture.service" /etc/systemd/system/
 printf '[Service]\nGroup=%s\n' "$group" > /etc/systemd/system/ulab-capture.service.d/operator.conf
+printf '[Service]\nSupplementaryGroups=%s\nEnvironment=ULAB_OPERATOR_GROUP=%s\n' "$group" "$group" > /etc/systemd/system/ulab-relay.service.d/operator.conf
 if [[ -r "$repo/REVISION" ]]; then
     install -m 0644 "$repo/REVISION" /opt/ulab/capture/REVISION
 elif git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
@@ -39,4 +40,7 @@ fi
 systemctl daemon-reload
 systemctl enable --now ulab-capture.service
 systemctl restart ulab-capture.service
+if systemctl is-active --quiet ulab-relay.service; then
+    systemctl restart ulab-relay.service
+fi
 echo "As the desktop user run: systemctl --user daemon-reload && systemctl --user enable --now ulab-dashboard"
