@@ -13,7 +13,7 @@ apt-get install -y --no-install-recommends tshark wireshark fonts-noto-cjk acl
 getent passwd ulab-capture >/dev/null || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ulab-capture
 install -d -m 0755 /opt/ulab/{capture,dissectors} /etc/systemd/system/ulab-capture.service.d
 install -m 0644 "$repo/capture/ulab_capture.py" /opt/ulab/capture/
-install -m 0644 "$repo/apps/raspberrypi/"dashboard.{py,html} /opt/ulab/
+install -m 0644 "$repo/apps/raspberrypi/"{dashboard.py,dashboard.html,translator.py} /opt/ulab/
 install -m 0644 "$repo/dissectors/ulab.lua" /opt/ulab/dissectors/
 install -m 0644 "$repo/capture/ulab-capture.service" /etc/systemd/system/
 printf '[Service]\nGroup=%s\n' "$group" > /etc/systemd/system/ulab-capture.service.d/operator.conf

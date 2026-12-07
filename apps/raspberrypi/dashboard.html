@@ -91,7 +91,19 @@ button:disabled { background:var(--disabled); color:var(--weak); border-color:va
 .observation th:first-child,.observation td:first-child { text-align:left; }
 .observation td { font-variant-numeric:tabular-nums; }
 .observation ul { margin:6px 0 12px; padding-left:20px; font-size:13px; color:var(--muted); }
+.tx-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
+.tx-full { grid-column:1/-1; }
+.tx-log { max-height:340px; overflow-y:auto; overflow-x:hidden; display:grid; gap:10px; margin-top:12px; }
+.tx-card { border:1px solid var(--line); border-radius:8px; padding:11px 13px; background:var(--surface); min-width:0; overflow-wrap:anywhere; }
+.tx-card.phone { background:var(--pale); border-color:var(--rule); }
+.tx-card.encrypted { border-style:dashed; background:#f4f7f5; }
+.tx-card.error { background:var(--warning); border-color:var(--error); }
+.tx-meta { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; font-size:13px; color:var(--muted); margin-bottom:6px; }
+.tx-tag { display:inline-block; padding:2px 7px; border-radius:4px; border:1px solid var(--line); font:600 12px var(--mono); color:var(--green); background:var(--paper); }
+.tx-orig { font-size:14px; color:var(--muted); margin-bottom:4px; }
+.tx-dest { font-size:17px; font-weight:650; color:var(--ink); border-top:1px solid var(--line); padding-top:5px; }
 @media (max-width:500px) {
+  .tx-grid { grid-template-columns:minmax(0,1fr); }
   .bar { padding:11px 14px; } main { padding:19px 14px 32px; }
   .fields { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
   .fields label:first-child { grid-column:1/-1; }
@@ -135,6 +147,26 @@ button:disabled { background:var(--disabled); color:var(--weak); border-color:va
 <div><dt>CPU 온도</dt><dd id="temperature">미확인</dd></div><div><dt>메모리 사용률</dt><dd id="memory">미확인</dd></div><div><dt>스로틀링 비트</dt><dd id="throttled">미확인</dd></div>
 <div><dt>마지막 중계 결과</dt><dd id="last">미확인</dd></div><div><dt>USB 멀티플렉서</dt><dd id="mux">미확인</dd></div><div><dt>상태 갱신</dt><dd id="updated">미확인</dd></div></dl></details>
 </section>
+<section class="panel" aria-labelledby="tx-title">
+<div class="section-title"><h2 id="tx-title">실시간 양방향 번역</h2><small id="tx-summary">평문·HMAC 자동 번역 대기</small></div>
+<p class="empty" id="tx-empty">중계기를 통과하는 평문(Mode 0)·HMAC(Mode 3) 텍스트와 암호화(Mode 1·2) 비교 결과가 실시간 표시됩니다.</p>
+<div class="tx-log" id="tx-log" aria-live="polite"></div>
+<form id="tx-form">
+<div class="tx-grid">
+  <label class="field">발신 기기<select id="tx-sender"><option value="laptop">Windows (laptop → iPhone)</option><option value="phone">iPhone (phone → Windows)</option></select></label>
+  <label class="field">번역 목표 언어<select id="tx-target"><option value="auto">자동 감지 규칙 (auto)</option><option value="en">영어 (en)</option><option value="ko">한국어 (ko)</option><option value="ja">일본어 (ja)</option></select></label>
+  <label class="field tx-full">메시지 입력<input id="tx-text" type="text" maxlength="1000" autocomplete="off" placeholder="양방향 번역 테스트 문구를 입력하세요"></label>
+</div>
+<details id="tx-rules-box"><summary>번역 엔진 및 언어 규칙</summary>
+<div class="tx-grid">
+  <label class="field">번역 백엔드<select id="tx-provider"><option value="auto">auto (무료·오프라인 자동 폴백)</option><option value="offline">offline (내장 오프라인 사전)</option><option value="google_free">google_free (무료 웹)</option><option value="openai">openai (API 키 설정 시)</option><option value="deepl">deepl (API 키 설정 시)</option><option value="google">google (API 키 설정 시)</option></select></label>
+  <label class="field">자동 규칙 (감지:목표)<input id="tx-rules" type="text" maxlength="120" value="ko:en,en:ko,ja:ko,zh:ko,default:ko"></label>
+</div>
+<div class="actions"><button id="tx-save-rules" type="button">규칙 적용</button><button id="tx-clear" type="button">번역 기록 비우기</button></div>
+</details>
+<div class="actions"><button class="primary" id="tx-send" type="submit">번역 전송</button></div>
+</form>
+</section>
 <section class="panel" aria-labelledby="files-title"><div class="section-title"><h2 id="files-title">캡처 기록</h2><small>.pcapng</small></div>
 <p class="empty" id="empty">기록 확인 중</p><div id="history"></div></section>
 </main>
@@ -146,7 +178,101 @@ const results = {complete:"저장됨",capturing:"수집 중",capture_error:"캡�
 const relayNames = {listening:"대기",connected:"연결 중",connecting:"연결 시도",stopping:"종료 중"};
 const endNames = {closed:"종료",cancelled:"취소",upstream_unavailable:"프록시 대기",transport_error:"연결 오류",progress_timeout:"시간 초과"};
 let data = null, busy = false, fetching = false, previous = null, rates = [null,null], key = "";
-const rows = new Map();
+const rows = new Map(), seenTx = new Set();
+let txSource = null, txRetryTimer = null, txRetries = 0, txConnected = false, txRulesSynced = false;
+const wireModeLabels = {PLAINTEXT:"평문 (Mode 0)",AES256GCM:"AES-GCM (Mode 1)",CHACHA20POLY1305:"ChaCha20 (Mode 2)",HMACSHA256:"HMAC-SHA256 (Mode 3)",DIRECT:"대시보드 테스트"};
+function appendTranslation(item) {
+  if (!item || !item.msg_id || seenTx.has(item.msg_id)) return;
+  seenTx.add(item.msg_id);
+  el("tx-empty").hidden = true;
+  const card = document.createElement("article");
+  const isPhone = item.sender === "phone";
+  const isEnc = item.status === "encrypted";
+  const isErr = item.status === "error";
+  card.className = "tx-card" + (isPhone ? " phone" : "") + (isEnc ? " encrypted" : "") + (isErr ? " error" : "");
+  card.dataset.msgId = item.msg_id;
+  const meta = document.createElement("div");
+  meta.className = "tx-meta";
+  const left = document.createElement("span");
+  const dirLabel = isPhone ? "iPhone (phone) → Windows" : "Windows (laptop) → iPhone";
+  const modeLabel = wireModeLabels[item.wire_mode] || item.wire_mode || "ULAB";
+  left.textContent = dirLabel + " · " + modeLabel;
+  const right = document.createElement("span");
+  right.className = "tx-tag";
+  if (isEnc) {
+    right.textContent = "암호화됨";
+  } else {
+    const srcL = String(item.detected_lang || item.source_lang || "auto").toUpperCase();
+    const dstL = String(item.target_lang || "auto").toUpperCase();
+    const lat = finite(item.latency_ms) ? item.latency_ms.toFixed(1) + " ms" : "0 ms";
+    right.textContent = srcL + " → " + dstL + " · " + lat + " · " + (item.provider || "auto");
+  }
+  meta.append(left, right);
+  const orig = document.createElement("p");
+  orig.className = "tx-orig";
+  orig.textContent = (isEnc ? "관측: " : "원문: ") + (item.text || "") + " (" + clock(item.timestamp) + ")";
+  const dest = document.createElement("p");
+  dest.className = "tx-dest";
+  dest.textContent = (isEnc ? "보안: " : isErr ? "번역 오류 (원문 유지): " : "번역: ") + (item.translated_text || "");
+  card.append(meta, orig, dest);
+  if (isErr && item.error) {
+    const errLine = document.createElement("p");
+    errLine.className = "note";
+    errLine.textContent = "사유: " + item.error;
+    card.append(errLine);
+  }
+  const log = el("tx-log");
+  log.append(card);
+  log.scrollTop = log.scrollHeight;
+}
+function renderTranslations(tx) {
+  const ready = !!(data?.token && !busy);
+  el("tx-send").disabled = !ready;
+  el("tx-save-rules").disabled = !ready;
+  el("tx-clear").disabled = !ready;
+  if (!tx) return;
+  if (Array.isArray(tx.items)) {
+    if (tx.items.length === 0 && seenTx.size > 0) {
+      seenTx.clear();
+      el("tx-log").replaceChildren();
+      el("tx-empty").hidden = false;
+    }
+    tx.items.forEach(appendTranslation);
+  }
+  const st = tx.stats || {}, lg = tx.loop_guard || {}, cfg = tx.config || {};
+  const streamTxt = txConnected ? "실시간 스트림" : "동기화 대기";
+  el("tx-summary").textContent = [streamTxt, "번역 " + (st.total_translated || 0) + "건",
+    "암호화 " + (st.total_encrypted_observed || 0) + "건", "루프차단 " + (lg.blocked_total || 0) + "건"].join(" · ");
+  if (!txRulesSynced && cfg.provider) {
+    el("tx-provider").value = cfg.provider;
+    if (cfg.auto_lang_rules_str) el("tx-rules").value = cfg.auto_lang_rules_str;
+    txRulesSynced = true;
+  }
+  if (!txSource && !txRetryTimer) connectTranslateStream();
+}
+function connectTranslateStream() {
+  if (txSource || typeof EventSource === "undefined" || !data?.translation) return;
+  try {
+    const es = new EventSource("/api/translate/events");
+    txSource = es;
+    es.onopen = () => { txConnected = true; txRetries = 0; };
+    es.onmessage = ev => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.event === "ready" && msg.snapshot) renderTranslations(msg.snapshot);
+        else if (msg.msg_id) appendTranslation(msg);
+      } catch {}
+    };
+    es.onerror = () => {
+      txConnected = false;
+      es.close();
+      txSource = null;
+      txRetries = Math.min(txRetries + 1, 6);
+      const delay = Math.min(10000, 1200 * Math.pow(1.5, txRetries - 1));
+      txRetryTimer = setTimeout(() => { txRetryTimer = null; connectTranslateStream(); }, delay);
+    };
+  } catch { txSource = null; }
+}
 const finite = value => typeof value === "number" && Number.isFinite(value);
 function bytes(x) {
   if (!finite(x) || x < 0) return "미확인";
@@ -289,6 +415,7 @@ function render() {
   });
   el("empty").hidden=!!list.length;
   el("empty").textContent=cap ? "저장된 캡처가 없습니다." : "캡처 서비스 연결을 기다립니다.";
+  renderTranslations(data?.translation);
 }
 async function refresh() {
   if(fetching) return;
@@ -308,7 +435,9 @@ async function act(action,payload) {
       body:JSON.stringify(payload),signal:AbortSignal.timeout(10000)});
     const body=await response.json();
     if (!response.ok || body.ok===false || body.error) throw Error(String(body.error || response.status));
-    message(({start:"캡처 시작을 요청했습니다.",stop:"캡처 중지를 요청했습니다.",open:"Pi에서 파일 열기를 요청했습니다.",live:"Pi에서 실시간 보기를 요청했습니다."})[action]);
+    message(({start:"캡처 시작을 요청했습니다.",stop:"캡처 중지를 요청했습니다.",open:"Pi에서 파일 열기를 요청했습니다.",live:"Pi에서 실시간 보기를 요청했습니다.",
+      translate:"양방향 번역을 처리했습니다.","translate/rules":"번역 엔진과 언어 규칙을 적용했습니다.","translate/clear":"번역 기록을 비웠습니다."})[action] || "요청을 처리했습니다.");
+    return body;
   } catch(error) { message("요청을 완료하지 못했습니다. "+error.message,true); }
   finally { busy=false; await refresh(); controls(); }
 }
@@ -323,6 +452,22 @@ el("private").onchange=controls;
 el("filter").oninput=controls;
 el("stop").onclick=() => act("stop",{id:el("stop").dataset.id});
 el("live").onclick=() => {if(el("form").reportValidity()) act("live",limits());};
+el("tx-form").onsubmit=async e => {
+  e.preventDefault();
+  const text=el("tx-text").value.trim();
+  if (!text || el("tx-send").disabled) return;
+  const uid=(crypto.randomUUID ? crypto.randomUUID() : Date.now()+"-"+Math.random().toString(16).slice(2));
+  const res=await act("translate",{msg_id:uid,sender:el("tx-sender").value,source_lang:"auto",target_lang:el("tx-target").value,text});
+  if (res?.value?.message) { appendTranslation(res.value.message); el("tx-text").value=""; }
+};
+el("tx-save-rules").onclick=() => {
+  txRulesSynced=false;
+  act("translate/rules",{provider:el("tx-provider").value,auto_lang_rules:el("tx-rules").value.trim()});
+};
+el("tx-clear").onclick=async () => {
+  await act("translate/clear",{});
+  seenTx.clear(); el("tx-log").replaceChildren(); el("tx-empty").hidden=false;
+};
 refresh(); setInterval(refresh,2400);
 </script>
 </body></html>

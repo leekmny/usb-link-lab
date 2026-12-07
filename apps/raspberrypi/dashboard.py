@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import shutil
 import subprocess
@@ -14,7 +15,9 @@ import time
 from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "capture" if (HERE/"capture").is_dir() else HERE.parents[1]/"capture"))
+import translator
 import ulab_capture as cap
 
 TOKEN = secrets.token_urlsafe(32)
@@ -22,6 +25,28 @@ GUI_LOCK = threading.Lock()
 gui_process = None
 cache = {}
 started = time.monotonic()
+TRANSLATION_HUB = translator.TranslationHub()
+
+
+def relay_translations_path():
+    return Path(os.environ.get("ULAB_TRANSLATIONS_PATH", "/run/ulab-relay/translations.json"))
+
+
+def _relay_translation_watcher():
+    last_mtime = None
+    while True:
+        time.sleep(0.35)
+        path = relay_translations_path()
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime_ns != last_mtime:
+            last_mtime = st.st_mtime_ns
+            TRANSLATION_HUB.ingest_relay_file(path)
+
+
+threading.Thread(target=_relay_translation_watcher, daemon=True).start()
 
 
 def command(args):
@@ -47,7 +72,7 @@ def memory():
 def optional(fn):
     try:
         return fn()
-    except (OSError, ValueError, KeyError, ZeroDivisionError, IndexError):
+    except (OSError, ValueError, KeyError, ZeroDivisionError, IndexError, AttributeError):
         return None
 
 
@@ -71,10 +96,12 @@ def status():
     throttled = cached("power",5,lambda: command(["vcgencmd","get_throttled"]))
     proc = cached("service",2,lambda: command(["systemctl","show","ulab-relay","-p","ActiveState","--value"]))
     capture = optional(lambda:cap.request_ctl({"action":"list"}))
+    optional(lambda:TRANSLATION_HUB.ingest_relay_file(relay_translations_path()))
     return {"relay":data,"health":{"temperature": optional(lambda:round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text())/1000,1)),
                   "memory_percent":optional(memory),"throttled":throttled,"iphone_usb":optional(phone),
                   "gadget_up":gadget,"service":proc,"iphone_mux":bool(mux) if mux is not None else None},
             "capture":capture or {"interfaces":{},"captures":[],"active":[],"free":None,"unavailable":True},
+            "translation":TRANSLATION_HUB.snapshot(),
             "local_display":graphical(),"token":TOKEN,"uptime":round(time.monotonic()-started)}
 
 
@@ -127,7 +154,7 @@ class Page(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(length))
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
-        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy","default-src 'self'; connect-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
 
     def json(self,obj,code=200):
@@ -141,6 +168,8 @@ class Page(BaseHTTPRequestHandler):
         path=urlsplit(self.path).path
         if path=="/api/status":
             return self.json(status())
+        if path=="/api/translate/events":
+            return self.stream_translations()
         if path=="/":
             html = (HERE/"dashboard.html").read_bytes()
             self.headers_for(len(html),"text/html; charset=utf-8")
@@ -164,6 +193,31 @@ class Page(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def stream_translations(self):
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.end_headers()
+        sub = TRANSLATION_HUB.subscribe()
+        try:
+            optional(lambda:TRANSLATION_HUB.ingest_relay_file(relay_translations_path()))
+            hello = json.dumps({"event":"ready","snapshot":TRANSLATION_HUB.snapshot()},ensure_ascii=False)
+            self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    item = sub.get(timeout=4.0)
+                    line = json.dumps(item,ensure_ascii=False)
+                    self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except (OSError, BrokenPipeError, ConnectionResetError):
+            return
+        finally:
+            TRANSLATION_HUB.unsubscribe(sub)
+
     def do_POST(self):
         if not self.host_ok() or not secrets.compare_digest(self.headers.get("X-ULAB-Token",""),TOKEN):
             return self.send_error(403)
@@ -171,7 +225,7 @@ class Page(BaseHTTPRequestHandler):
             return self.send_error(403)
         try:
             n=int(self.headers.get("Content-Length","0"))
-            if not 1<=n<=2048 or self.headers.get_content_type()!="application/json":
+            if not 1<=n<=8192 or self.headers.get_content_type()!="application/json":
                 return self.send_error(400)
             req=json.loads(self.rfile.read(n))
             if not isinstance(req,dict):
@@ -181,6 +235,15 @@ class Page(BaseHTTPRequestHandler):
                 val=cap.request_ctl({**req,"action":action})
             elif action in ("live","open"):
                 open_gui(action,req)
+                val=None
+            elif action=="translate":
+                role=str(req.get("role") or "dashboard").strip().lower()
+                created, record=TRANSLATION_HUB.submit_sync(req,bound_role=role)
+                val={"created":created,"message":record}
+            elif action=="translate/rules":
+                val=TRANSLATION_HUB.service.update_rules(req)
+            elif action=="translate/clear":
+                TRANSLATION_HUB.clear_history()
                 val=None
             else:
                 return self.send_error(404)

@@ -15,6 +15,7 @@ import sys
 import uuid
 
 import gadget
+import translator
 
 
 BUFFER = 64 * 1024
@@ -64,9 +65,14 @@ class Settings:
 
 
 class Relay:
-    def __init__(self, config, status, half_close_timeout=HALF_CLOSE_TIMEOUT, check_upstream=None):
+    def __init__(self, config, status, half_close_timeout=HALF_CLOSE_TIMEOUT, check_upstream=None,
+                 translations=None, translator_service=None):
         self.config = config
         self.status = Path(status)
+        self.translations_path = Path(translations) if translations else self.status.parent / "translations.json"
+        self.translation_hub = translator.TranslationHub(
+            service=translator_service, export_path=self.translations_path)
+        self.translate_tasks = set()
         self.half_close_timeout = half_close_timeout
         self.check_upstream = check_upstream
         self.task = None
@@ -74,6 +80,41 @@ class Relay:
         self.sessions_started = self.sessions_closed = self.sessions_rejected = 0
         self.counts = {"bytes_windows_to_iphone": 0, "bytes_iphone_to_windows": 0}
         self.last_result = None
+
+    async def _process_wire_observation(self, obs):
+        with suppress(Exception):
+            if obs.get("kind") == "encrypted":
+                await asyncio.to_thread(
+                    self.translation_hub.record_encrypted_wire_item,
+                    msg_id=obs["msg_id"],
+                    sender=obs["sender"],
+                    wire_mode=obs["wire_mode"],
+                    data_bytes=obs["data_bytes"],
+                    timestamp=obs.get("timestamp"),
+                )
+            elif obs.get("kind") == "visible_text":
+                await self.translation_hub.submit_async(
+                    {
+                        "msg_id": obs["msg_id"],
+                        "sender": obs["sender"],
+                        "source_lang": "auto",
+                        "target_lang": "auto",
+                        "text": obs["text"],
+                        "timestamp": obs.get("timestamp"),
+                    },
+                    wire_mode=obs["wire_mode"],
+                )
+
+    def _schedule_wire_observation(self, obs):
+        if self.stopping:
+            return
+        task = asyncio.create_task(self._process_wire_observation(obs))
+        self.translate_tasks.add(task)
+        task.add_done_callback(self.translate_tasks.discard)
+
+    async def wait_translations(self):
+        if self.translate_tasks:
+            await asyncio.gather(*list(self.translate_tasks), return_exceptions=True)
 
     def publish(self):
         state = "stopping" if self.stopping else "connected" if self.task else "listening"
@@ -99,7 +140,7 @@ class Relay:
         self.sessions_started += 1
         self.task = asyncio.create_task(self.session(reader, writer))
 
-    async def pump(self, reader, writer, counter, local_counts):
+    async def pump(self, reader, writer, counter, local_counts, tap=None, direction=None):
         while True:
             block = await reader.read(BUFFER)
             if not block:
@@ -110,6 +151,9 @@ class Relay:
             await asyncio.wait_for(writer.drain(), WRITE_TIMEOUT)
             self.counts[counter] += len(block)
             local_counts[counter] += len(block)
+            if tap is not None and direction is not None:
+                with suppress(Exception):
+                    tap.feed(direction, block)
 
     async def session(self, windows_reader, windows_writer):
         local_id = uuid.uuid4().hex
@@ -132,11 +176,12 @@ class Relay:
             writers.append(phone_writer)
             for writer in writers:
                 writer.transport.set_write_buffer_limits(high=BUFFER, low=BUFFER // 4)
+            tap = translator.UlabStreamTap(self._schedule_wire_observation)
             tasks = [
                 asyncio.create_task(self.pump(windows_reader, phone_writer,
-                                               "bytes_windows_to_iphone", local_counts)),
+                                               "bytes_windows_to_iphone", local_counts, tap, "c2s")),
                 asyncio.create_task(self.pump(phone_reader, windows_writer,
-                                               "bytes_iphone_to_windows", local_counts)),
+                                               "bytes_iphone_to_windows", local_counts, tap, "s2c")),
             ]
             finished, remaining = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for done in finished:
@@ -178,6 +223,12 @@ class Relay:
             task = self.task
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if self.translate_tasks:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.wait_translations(), 2)
+            for t in list(self.translate_tasks):
+                t.cancel()
+            await asyncio.gather(*list(self.translate_tasks), return_exceptions=True)
         self.publish()
 
 
