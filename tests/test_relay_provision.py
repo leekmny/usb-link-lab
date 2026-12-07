@@ -70,3 +70,31 @@ class ProvisionTests(unittest.TestCase):
             self.assertNotIn("synthetic-secret", run.stdout + run.stderr)
             self.assertNotIn("private_unexpected_key", run.stdout + run.stderr)
             self.assertEqual(json.loads(run.stdout)["event"], "unavailable")
+
+    def test_android_upstream_preserves_saved_iphone_and_checks_owner(self):
+        from configure import write_config
+        from relay import Settings
+        from usb_proxy import main as proxy_main
+        from unittest.mock import patch
+        import gadget
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ios = Settings("demo0", "192.0.2.1", "192.0.2.2", 43123, 43124)
+            udid = "C" * 40
+            write_config(root, ios, udid)
+            android = Settings.parse(dict(json.loads((root / "relay.json").read_text()), adb_owner_uid=1000))
+            write_config(root, android, None)
+            self.assertEqual(Settings.load(root / "relay.json"), android)
+            self.assertEqual((root / "iphone.udid").read_text().strip(), udid)
+            with patch.object(Settings, "load", return_value=android):
+                self.assertEqual(proxy_main(check_config=True), 1)
+            with patch.object(gadget, "loopback_owned_by", return_value=True) as check:
+                self.assertTrue(gadget.upstream_available(android))
+                check.assert_called_once_with(43124, 1000)
+            with self.assertRaises(ValueError):
+                Settings.parse(dict(json.loads((root / "relay.json").read_text()), adb_owner_uid=0))
+            write_config(root, ios, udid)
+            self.assertEqual(Settings.load(root / "relay.json"), ios)
+            with patch.object(Settings, "load", return_value=ios):
+                self.assertEqual(proxy_main(check_config=True), 0)

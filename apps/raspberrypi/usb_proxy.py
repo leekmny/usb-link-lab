@@ -21,9 +21,13 @@ def iproxy_argv(help_text, udid, local_port):
     return ["/usr/bin/iproxy", "-l", "-u", udid, "-s", "127.0.0.1", f"{local_port}:43123"]
 
 
-def main():
+def main(check_config=False):
     try:
         cfg = Settings.load("/etc/ulab/relay.json")
+        if check_config:
+            return int(cfg.adb_owner_uid is not None)
+        if cfg.adb_owner_uid is not None:
+            return 0
         udid = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "iphone.udid").read_text().strip()
         child_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         help_text = subprocess.check_output(["/usr/bin/iproxy", "--help"], text=True,
@@ -41,4 +45,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:] == ["--check-config"]))

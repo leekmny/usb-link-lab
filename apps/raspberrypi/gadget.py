@@ -85,7 +85,20 @@ def iproxy_owns_port(port):
         uid = directory_uid(Path("/run/ulab-iproxy").lstat())
         if uid is None:
             return False
+        return loopback_owned_by(port, uid)
+    except OSError:
+        return False
+
+
+def loopback_owned_by(port, uid):
+    try:
         with Path("/proc/net/tcp").open() as table:
             return owned_loopback_listener(table, port, uid)
     except OSError:
         return False
+
+
+def upstream_available(config):
+    if config.adb_owner_uid is not None:
+        return loopback_owned_by(config.upstream_port, config.adb_owner_uid)
+    return iproxy_owns_port(config.upstream_port)
