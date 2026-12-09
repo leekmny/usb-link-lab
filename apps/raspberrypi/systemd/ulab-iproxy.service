@@ -11,6 +11,7 @@ Type=exec
 DynamicUser=yes
 User=ulab-iproxy
 LoadCredential=iphone.udid:/etc/ulab/iphone.udid
+ExecCondition=/usr/bin/python3 -B /opt/ulab/usb_proxy.py --check-config
 ExecStart=/usr/bin/python3 -B /opt/ulab/usb_proxy.py
 Restart=always
 RestartSec=3

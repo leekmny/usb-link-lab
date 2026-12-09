@@ -38,6 +38,7 @@ class Settings:
     windows_address: str
     listen_port: int
     upstream_port: int
+    adb_owner_uid: int | None = None
 
     @classmethod
     def parse(cls, values):
@@ -56,6 +57,9 @@ class Settings:
                 raise ValueError("invalid unprivileged port")
         if config.upstream_port == config.listen_port:
             raise ValueError("select distinct frontend and upstream ports")
+        uid = config.adb_owner_uid
+        if uid is not None and (type(uid) is not int or not 0 < uid < 4294967295):
+            raise ValueError("ADB forward requires an unprivileged local socket owner")
         return config
 
     @classmethod
@@ -183,7 +187,7 @@ class Relay:
 
 async def run(config, status):
     relay = Relay(config, status,
-                  check_upstream=lambda: gadget.iproxy_owns_port(config.upstream_port))
+                  check_upstream=lambda: gadget.upstream_available(config))
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
