@@ -42,9 +42,12 @@ sudo bash apps/raspberrypi/install.sh
 sudo python3 /opt/ulab/configure.py --pair --enable
 sudo bash capture/install-observatory.sh "$(id -un)"
 systemctl --user daemon-reload
-systemctl --user enable --now ulab-dashboard
+systemctl --user enable ulab-dashboard
+systemctl --user restart ulab-dashboard
 bash apps/raspberrypi/desktop/install-desktop.sh
 ```
+
+기존 설치를 업데이트할 때는 `apps/raspberrypi/install.sh`를 먼저 실행해 중계기 코드를 설치하고, `capture/install-observatory.sh`로 대시보드를 업데이트합니다. 이 스크립트는 실행 중인 대시보드를 재시작하고 확인 명령을 출력합니다. 업데이트 후 `curl -s http://127.0.0.1:8765/api/status`의 `translation.relay_synced`가 `true`인지, `/run/ulab-relay/private/` 아래 `translations.json`(0640)과 `control.sock`(0660)이 데스크톱 사용자 그룹으로 생성됐는지 확인합니다. 대시보드는 같은 데스크톱 계정(UID)에서 온 루프백 연결에만 응답합니다.
 
 - **iPhone이 잠겨 있다는 결과**가 나오면 본체에서 암호를 입력해 잠금을 풀고 화면을 켠 상태로 유지합니다. iPhone에 Pi의 신뢰 요청이 표시되면 승인한 뒤 설정 명령을 다시 실행합니다. 성공하면 Pi에 USB 전용 기기를 선택했다는 결과가 표시됩니다. 암호나 기기 식별자는 보고할 필요가 없습니다.
 - **USB 목록에는 보이는데 멀티플렉서가 기기를 찾지 못하면** Pi 데스크톱의 카메라·사진 가져오기 창을 확인합니다. 해당 iPhone의 카메라 마운트만 해제하고 usbmuxd의 장치 수를 재확인합니다. 다른 저장장치의 마운트는 유지합니다. `idevice_id -l | wc -l`은 전체 식별자를 출력하지 않고 연결 대수만 보여줍니다.
