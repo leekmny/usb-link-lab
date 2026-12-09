@@ -21,7 +21,7 @@ jobs:
         run: |
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --output gradle-8.10.2-bin.zip \
             https://downloads.gradle.org/distributions/gradle-8.10.2-bin.zip
