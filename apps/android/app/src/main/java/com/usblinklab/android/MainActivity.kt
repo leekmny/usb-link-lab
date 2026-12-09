@@ -1,5 +1,6 @@
 package com.usblinklab.android
 
+import android.app.Application
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -21,6 +22,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.usblinklab.android.core.ItemMeta
@@ -33,7 +36,8 @@ import java.io.IOException
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
-    private lateinit var server: UlabServer
+    private lateinit var transfers: TransferModel
+    private val server get() = transfers.server
     private lateinit var pairing: PairingKey
     private lateinit var secret: EditText
     private lateinit var mode: Spinner
@@ -45,8 +49,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var sendFile: Button
     private var running = false
     private var pickerMode: Mode? = null
-    private var exportFile: File? = null
-    private val workers = Executors.newSingleThreadExecutor()
+    private var exportItemId: String? = null
 
     private val scan = registerForActivityResult(ScanContract()) { result ->
         result.contents?.let {
@@ -73,10 +76,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private val createDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val file = exportFile
-        exportFile = null
-        if (uri != null && file != null) {
+        val itemId = exportItemId
+        exportItemId = null
+        if (uri != null && itemId != null) {
             work {
+                val file = server.exportFile(itemId) ?: throw IOException("The item is no longer available")
                 val output = contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Cannot export item")
                 output.use { sink -> file.inputStream().use { source -> source.copyTo(sink) } }
                 ui { message("Item exported") }
@@ -86,6 +90,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pickerMode = savedInstanceState?.getString("pickerMode")?.let { name ->
+            Mode.entries.firstOrNull { it.name == name }
+        }
+        exportItemId = savedInstanceState?.getString("exportItemId")
+        transfers = ViewModelProvider(this)[TransferModel::class.java]
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_main)
         val screen = findViewById<View>(R.id.screen)
@@ -104,9 +113,7 @@ class MainActivity : ComponentActivity() {
         sendText = findViewById(R.id.send_text)
         sendFile = findViewById(R.id.send_file)
         pairing = PairingKey(this)
-        runCatching { pairing.restore() }.onSuccess { key ->
-            key?.let { secret.setText(UlabWire.hex(it)); it.fill(0) }
-        }.onFailure { message("Saved pairing secret is unavailable") }
+        restorePairing()
 
         val scanButton = findViewById<Button>(R.id.scan)
         val generate = findViewById<Button>(R.id.generate)
@@ -115,9 +122,9 @@ class MainActivity : ComponentActivity() {
         mode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
             Mode.entries.map { it.label() })
         mode.setSelection(Mode.AES256GCM.ordinal)
-        server = UlabServer(
-            File(filesDir, "transfers"),
-            onState = { state -> ui {
+        transfers.observe(
+            onState = { ui {
+                val state = transfers.state
                 running = state.running
                 status.text = state.status + "\n" + state.pending + " outstanding / 32" +
                     if (state.paused && state.pending > 0) " · Queue paused" else ""
@@ -164,17 +171,14 @@ class MainActivity : ComponentActivity() {
                 android.app.AlertDialog.Builder(this).setMessage(
                     "Stopping interrupts sending and receiving. Unsent queued transfers stay paused until you restart."
                 ).setNegativeButton("Keep running", null)
-                    .setPositiveButton("Stop server") { _, _ -> server.stop() }.show()
+                    .setPositiveButton("Stop server") { _, _ ->
+                        server.stop()
+                        restorePairing()
+                    }.show()
             } else {
                 val value = secret.text.toString()
                 try {
-                    val key = UlabWire.parsePsk(value)
-                    try {
-                        server.start(value)
-                        pairing.save(key)
-                    } finally {
-                        key.fill(0)
-                    }
+                    server.start(value, pairing::save)
                 } catch (e: Exception) {
                     message(e.message ?: "Cannot start server")
                 }
@@ -195,15 +199,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pickerMode", pickerMode?.name)
+        outState.putString("exportItemId", exportItemId)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onStop() {
-        if (pickerMode == null && exportFile == null) server.stop()
+        if (pickerMode == null && exportItemId == null) server.stop()
         super.onStop()
     }
 
     override fun onDestroy() {
-        server.close()
-        workers.shutdownNow()
+        transfers.detach()
         super.onDestroy()
+    }
+
+    private fun restorePairing() {
+        runCatching { pairing.restore() }.onSuccess { key ->
+            key?.let {
+                try {
+                    secret.setText(UlabWire.hex(it))
+                } finally {
+                    it.fill(0)
+                }
+            }
+        }.onFailure { message("Saved pairing secret is unavailable") }
     }
 
     private fun selectedMode() = Mode.entries[mode.selectedItemPosition]
@@ -220,7 +241,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun work(finished: () -> Unit = {}, action: () -> Unit) {
-        workers.execute {
+        transfers.workers.execute {
             try {
                 action()
             } catch (e: Exception) {
@@ -253,10 +274,10 @@ class MainActivity : ComponentActivity() {
 
     private fun received(item: ReceivedItem) {
         val warning = if (item.mode == Mode.PLAINTEXT) "\nUnauthenticated content" else ""
-        card("Received" + warning, item.mode, item.meta, item.text, item.file)
+        card("Received" + warning, item.mode, item.meta, item.text, item.id)
     }
 
-    private fun card(title: String, protection: Mode, meta: ItemMeta, text: String?, file: File? = null) {
+    private fun card(title: String, protection: Mode, meta: ItemMeta, text: String?, itemId: String? = null) {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(14.dp(), 12.dp(), 14.dp(), 12.dp())
@@ -278,11 +299,11 @@ class MainActivity : ComponentActivity() {
             this.text = listOfNotNull(meta.name.ifEmpty { null }, meta.size.toString() + " bytes",
                 text?.ifEmpty { "(empty message)" }).joinToString("\n")
         })
-        if (file != null) {
+        if (itemId != null) {
             panel.addView(Button(this).apply {
                 this.text = "Export"
                 setOnClickListener {
-                    exportFile = file
+                    exportItemId = itemId
                     createDocument.launch(meta.name.ifEmpty { "message.txt" })
                 }
             })
@@ -293,4 +314,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun Int.dp() = (this * resources.displayMetrics.density + 0.5f).toInt()
+}
+
+internal class TransferModel(application: Application) : AndroidViewModel(application) {
+    private data class Observer(
+        val state: () -> Unit,
+        val sent: (UlabServer.SentItem) -> Unit,
+        val received: (ReceivedItem) -> Unit,
+    )
+
+    @Volatile private var observer: Observer? = null
+    @Volatile var state = UlabServer.State(false, false, false, 0, "Server stopped")
+        private set
+    val workers = Executors.newSingleThreadExecutor()
+    val server = UlabServer(
+        File(application.filesDir, "transfers"),
+        onState = { state = it; observer?.state?.invoke() },
+        onSent = { observer?.sent?.invoke(it) },
+        onReceived = { observer?.received?.invoke(it) },
+    )
+
+    fun observe(onState: () -> Unit, onSent: (UlabServer.SentItem) -> Unit, onReceived: (ReceivedItem) -> Unit) {
+        observer = Observer(onState, onSent, onReceived)
+        onState()
+    }
+
+    fun detach() { observer = null }
+
+    override fun onCleared() {
+        server.close()
+        workers.shutdownNow()
+    }
 }

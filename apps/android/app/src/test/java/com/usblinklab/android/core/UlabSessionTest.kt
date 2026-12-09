@@ -5,9 +5,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class UlabSessionTest {
@@ -136,6 +139,129 @@ class UlabSessionTest {
                 val (_, read) = UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true)
                 assertEquals(FrameType.OPEN, UlabWire.read(socket.getInputStream(), read, 0).type)
             }
+        }
+    }
+
+    @Test fun authenticatedPairingReplacesExistingSecretOnlyAfterClientFinish() {
+        val states = LinkedBlockingQueue<UlabServer.State>()
+        val persisted = LinkedBlockingQueue<ByteArray>()
+        val candidate = UlabWire.randomBytes(32)
+        fun save(key: ByteArray) { persisted.add(key.copyOf()) }
+        UlabServer(temp.newFolder(), { states.add(it) }, {}, {}, 0).use { server ->
+            fun connect() = Socket("127.0.0.1", checkNotNull(server.localPort)).apply { soTimeout = 5000 }
+            fun awaitHandshakeFailure() {
+                while (states.await().status != "Handshake failed") { /* wait for disconnected state */ }
+            }
+
+            server.start(UlabWire.hex(candidate), ::save)
+            // Stopping a listener before an invitation is used leaves the saved key alone.
+            server.stop()
+            assertTrue(persisted.isEmpty())
+            server.start(UlabWire.hex(psk))
+            connect().use { socket -> UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true) }
+            server.stop()
+
+            server.start(UlabWire.hex(candidate), ::save)
+            // A client that drops the connection after server hello never authenticates.
+            connect().use { socket ->
+                val hello = UlabWire.handshakeRecord(candidate, 1, UlabWire.randomBytes(32))
+                socket.getOutputStream().write(hello)
+                assertEquals(73, socket.getInputStream().readNBytes(73).size)
+            }
+            awaitHandshakeFailure()
+            assertTrue(persisted.isEmpty())
+            server.stop()
+            server.start(UlabWire.hex(psk))
+            connect().use { socket -> UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true) }
+            server.stop()
+
+            server.start(UlabWire.hex(candidate), ::save)
+            connect().use { socket ->
+                UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), candidate, true)
+                assertArrayEquals(candidate, persisted.await())
+            }
+            connect().use { socket ->
+                UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), candidate, true)
+            }
+            assertTrue(persisted.isEmpty())
+        }
+    }
+
+    @Test fun delayedOpenCompletesAfterOriginalDrainDeadlineAndRestartsTheWait() {
+        val clock = AtomicLong(1)
+        val root = temp.newFolder()
+        val store = UlabStore(root)
+        val overBudget = Job(Mode.HMACSHA256, ItemMeta("file", "oversized.bin", "application/octet-stream",
+            UlabWire.SESSION_LIMIT), temp.newFile())
+        val received = LinkedBlockingQueue<ReceivedItem>()
+        val mode = Mode.HMACSHA256
+        val id = UlabWire.randomBytes(16)
+        val file = ByteArray(UlabWire.CHUNK + 1) { 79 }
+        ServerSocket(0).use { listener ->
+            Socket("127.0.0.1", listener.localPort).use { peer ->
+                peer.soTimeout = 5000
+                val session = UlabSession(listener.accept(), store, takeJob = { overBudget.takeIf(it) },
+                    finished = { _, _ -> }, received = { received.add(it) }, authenticated = {},
+                    interrupted = {}, nanoTime = clock::get)
+                val worker = thread { session.run(psk) }
+                try {
+                    val input = peer.getInputStream()
+                    val output = peer.getOutputStream()
+                    val (write, read) = UlabWire.handshake(input, output, psk, true)
+                    fun send(type: FrameType, seq: Long, bytes: ByteArray, index: ULong = 0u) =
+                        output.write(UlabWire.encode(Frame(type, mode, seq, id, index, bytes), write))
+                    fun sendDrain(stage: String, seq: Long) = output.write(UlabWire.encode(
+                        Frame(FrameType.DRAIN, Mode.PLAINTEXT, seq, ByteArray(16), 0u,
+                            UlabBody.json("stage" to stage)), write))
+
+                    assertEquals("request", UlabBody.validate(UlabWire.read(input, read, 0))["stage"])
+                    send(FrameType.OPEN, 0, UlabBody.json("mode" to mode.ordinal))
+                    assertEquals("ready", UlabBody.validate(UlabWire.read(input, read, 1))["stage"])
+                    // Let the original drain deadline pass while the incoming transfer is active.
+                    clock.addAndGet(TimeUnit.SECONDS.toNanos(59))
+                    send(FrameType.META, 1, ItemMeta("file", "test.bin", "application/octet-stream",
+                        file.size.toLong()).body())
+                    send(FrameType.DATA, 2, file.copyOfRange(0, UlabWire.CHUNK))
+                    sendDrain("request", 3)
+                    fun stagedLength() = root.resolve("received").listFiles().orEmpty()
+                        .singleOrNull()?.resolve("content.bin")?.length()
+                    val waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (stagedLength() != UlabWire.CHUNK.toLong() && System.nanoTime() < waitUntil) {
+                        Thread.sleep(5)
+                    }
+                    assertEquals(UlabWire.CHUNK.toLong(), stagedLength())
+                    clock.addAndGet(TimeUnit.SECONDS.toNanos(2))
+                    send(FrameType.DATA, 4, file.copyOfRange(UlabWire.CHUNK, file.size), 1u)
+                    send(FrameType.END, 5, UlabBody.json("bytes" to file.size, "chunks" to 2,
+                        "sha256" to UlabWire.hex(UlabWire.sha256(file))), 2u)
+                    assertEquals("complete", UlabBody.validate(UlabWire.read(input, read, 2))["stage"])
+                    assertEquals("ready", UlabBody.validate(UlabWire.read(input, read, 3))["stage"])
+                    clock.addAndGet(TimeUnit.SECONDS.toNanos(59))
+                    sendDrain("ready", 6)
+                    assertArrayEquals(file, received.await().file.readBytes())
+                } finally {
+                    session.close()
+                    worker.join(5000)
+                    assertFalse(worker.isAlive)
+                }
+            }
+        }
+    }
+
+    @Test fun closeFailureDiscardsStagingAndRestoresQueueSlot() {
+        val root = temp.newFolder()
+        UlabServer(root, {}, {}, {}, 0).use { server ->
+            val contents = byteArrayOf(1, 2, 3)
+            val error = assertThrows(IOException::class.java) {
+                server.enqueueFile(Mode.PLAINTEXT, "broken.bin", "application/octet-stream", contents.size.toLong()) {
+                    object : ByteArrayInputStream(contents) {
+                        override fun close() { throw IOException("close failed") }
+                    }
+                }
+            }
+            assertEquals("close failed", error.message)
+            assertTrue(root.resolve("outgoing").listFiles().orEmpty().isEmpty())
+            repeat(32) { server.enqueueText(Mode.HMACSHA256, "job $it") }
         }
     }
 

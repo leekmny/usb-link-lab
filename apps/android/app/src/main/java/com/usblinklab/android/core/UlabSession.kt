@@ -17,6 +17,7 @@ internal class UlabSession(
     private val authenticated: () -> Unit,
     private val interrupted: () -> Unit,
     private val client: Boolean = false,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) {
     private val gate = Object()
     private val zero = ByteArray(16)
@@ -53,8 +54,7 @@ internal class UlabSession(
         var count = 0L
     }
 
-    private class Receiving(val id: ByteArray, val mode: Mode) {
-        var deadline = transferDeadline()
+    private class Receiving(val id: ByteArray, val mode: Mode, var deadline: Long) {
         var staged: UlabStore.Incoming? = null
         var readyStarted = false
     }
@@ -154,13 +154,13 @@ internal class UlabSession(
     }
 
     private fun setReadDeadline(end: Long) {
-        val remaining = end - System.nanoTime()
+        val remaining = end - nanoTime()
         if (remaining <= 0) throw SocketTimeoutException("Record timed out")
         socket.soTimeout = (NANOSECONDS.toMillis(remaining) + 1).toInt()
     }
 
     private fun expired(): Boolean {
-        val now = System.nanoTime()
+        val now = nanoTime()
         return listOfNotNull(outgoing?.deadline, incoming?.deadline, drainDeadline, writeDeadline)
             .any { it != 0L && now - it >= 0 }
     }
@@ -193,7 +193,6 @@ internal class UlabSession(
             return Control(drain("request"), Effect.REQUEST)
         }
         if (requestWritten && outgoing == null && incoming == null && pendingComplete == 0) {
-            updateDrainDeadline()
             if (peerRequest && !readyStarted) {
                 readyStarted = true
                 return Control(drain("ready"), Effect.READY)
@@ -233,10 +232,7 @@ internal class UlabSession(
                 writingComplete = false
                 peerCompleteWritten++
             }
-            Effect.REQUEST -> {
-                requestWritten = true
-                updateDrainDeadline()
-            }
+            Effect.REQUEST -> requestWritten = true
             Effect.READY -> {
                 readyWritten = true
                 finishDrain()
@@ -245,6 +241,7 @@ internal class UlabSession(
                 outgoing?.deadline = transferDeadline()
             }
         }
+        updateDrainDeadline()
     }
 
     private fun handle(frame: Frame) {
@@ -254,7 +251,7 @@ internal class UlabSession(
                 checkWire(!peerRequest && incoming == null &&
                     pendingComplete == (if (writingComplete) 1 else 0), "OPEN conflicts with incoming state")
                 checkWire(incomingIds.size < UlabWire.ITEM_LIMIT && incomingIds.add(UlabWire.hex(frame.id)), "Invalid new item ID")
-                incoming = Receiving(frame.id, frame.mode)
+                incoming = Receiving(frame.id, frame.mode, transferDeadline())
                 controls.add(Control(ack(frame, "ready"), Effect.ITEM_READY))
             }
             FrameType.META, FrameType.DATA, FrameType.END -> {
@@ -307,10 +304,15 @@ internal class UlabSession(
             }
             FrameType.ERROR -> throw WireException("Peer closed with protocol_error")
         }
+        updateDrainDeadline()
     }
 
     private fun updateDrainDeadline() {
-        if (outgoing == null && incoming == null && pendingComplete == 0 && drainDeadline == 0L && !endedNormally) {
+        // OPEN can have been in flight when our request was written. Let item and write
+        // deadlines cover the transfer through its completion ACK.
+        if (!requestWritten || endedNormally || outgoing != null || incoming != null || pendingComplete != 0) {
+            drainDeadline = 0
+        } else if (drainDeadline == 0L) {
             drainDeadline = transferDeadline()
         }
     }
@@ -328,9 +330,10 @@ internal class UlabSession(
     private fun frame(type: FrameType, mode: Mode, id: ByteArray, body: Pair<String, Any>) =
         Frame(type, mode, 0, id, 0u, UlabBody.json(body))
 
+    private fun deadline(ms: Long) = nanoTime() + ms * 1_000_000
+    private fun transferDeadline() = deadline(60_000)
+
     companion object {
-        private fun deadline(ms: Long) = System.nanoTime() + ms * 1_000_000
-        private fun transferDeadline() = deadline(60_000)
 
         internal fun canAdmit(bytes: Long, frames: Long, size: Long, peerCompleted: Int): Boolean {
             val remaining = UlabWire.ITEM_LIMIT - peerCompleted

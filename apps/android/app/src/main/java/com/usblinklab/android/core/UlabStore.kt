@@ -12,7 +12,9 @@ internal data class Job(val mode: Mode, val meta: ItemMeta, val file: File) {
     fun discard() { file.delete() }
 }
 
-data class ReceivedItem(val mode: Mode, val meta: ItemMeta, val file: File, val text: String?)
+data class ReceivedItem(val mode: Mode, val meta: ItemMeta, val file: File, val text: String?) {
+    val id: String get() = file.parentFile!!.name
+}
 
 internal class UlabStore(root: File) {
     private val incoming = File(root, "received")
@@ -82,6 +84,11 @@ internal class UlabStore(root: File) {
                 ReceivedItem(mode, meta, file, preview(meta, file))
             }.getOrNull()
         }
+
+    fun exportFile(id: String): File? {
+        if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
+        return File(File(incoming, id), "content.bin").takeIf { it.isFile }
+    }
 
     private fun ensureSpace(directory: File, size: Long) =
         checkWire(directory.usableSpace >= size + UlabWire.JSON_LIMIT, "Insufficient storage")

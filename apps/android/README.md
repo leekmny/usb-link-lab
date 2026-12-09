@@ -25,7 +25,7 @@ try {
 }
 ~~~
 
-Open USBLinkLab. Use Scan QR to import the invitation displayed by the Windows app, or enter a `ULABQR1:` payload or a 64-digit hexadecimal secret. Generate creates a random key for a client that can import it. Copy places the key on the clipboard. Start server saves the key with Android Keystore protection.
+Open USBLinkLab. Use Scan QR to import the invitation displayed by the Windows app, or enter a `ULABQR1:` payload or a 64-digit hexadecimal secret. Generate creates a random key for a client that can import it. Copy places the key on the clipboard. Start server keeps the candidate key in memory until Windows authenticates successfully, then saves it with Android Keystore protection. If the invitation is canceled, expires, or fails authentication, stop the Android listener to use the previous saved key again.
 
 Outgoing protection is captured when you queue each text or choose a file. The queue holds up to 32 outstanding transfers. Received items are saved in app storage and can be exported from history. Mode 0 received cards are labeled **Unauthenticated content**. Keep the app open during a transfer. Stopping the server or leaving the app interrupts transfers in both directions. Unsent items stay queued while the app is open and resume on server restart or via **Resume queued transfers**. Retry an unconfirmed transfer by queueing it again.
 

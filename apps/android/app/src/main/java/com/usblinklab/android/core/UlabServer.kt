@@ -28,15 +28,16 @@ class UlabServer(
     private var status = "Server stopped"
     private val gate = Any()
 
-    private class Listener(val socket: ServerSocket) {
+    private class Listener(val socket: ServerSocket, var saveOnAuthentication: ((ByteArray) -> Unit)?) {
         var session: UlabSession? = null
         var connected = false
     }
 
     val localPort: Int? get() = synchronized(gate) { listener?.socket?.localPort }
     fun recentItems() = store.recent()
+    fun exportFile(id: String) = store.exportFile(id)
 
-    fun start(pairing: String) {
+    fun start(pairing: String, onAuthenticated: ((ByteArray) -> Unit)? = null) {
         val psk = UlabWire.parsePsk(pairing)
         synchronized(gate) {
             check(!disposed) { "Server is closed" }
@@ -58,7 +59,7 @@ class UlabServer(
                 psk.fill(0)
                 throw e
             }
-            val current = Listener(socket)
+            val current = Listener(socket, onAuthenticated)
             listener = current
             pairedKeyHash = keyHash
             paused = false
@@ -105,10 +106,12 @@ class UlabServer(
         }
         var staged: Job? = null
         try {
-            staged = open().use { store.stage(mode, kind, name, media, size, it) }
+            val job = open().use { source ->
+                store.stage(mode, kind, name, media, size, source).also { staged = it }
+            }
             synchronized(gate) {
                 check(!disposed) { "Server is closed" }
-                queue.addLast(staged)
+                queue.addLast(job)
                 publish()
             }
         } catch (e: Exception) {
@@ -163,11 +166,12 @@ class UlabServer(
             received = { item -> synchronized(gate) { if (!disposed) onReceived(item) } },
             authenticated = {
                 synchronized(gate) {
-                    if (listener === current) {
-                        current.connected = true
-                        status = "Peer authenticated"
-                        publish()
-                    }
+                    check(listener === current) { "Listener stopped before authentication" }
+                    current.saveOnAuthentication?.invoke(psk)
+                    current.saveOnAuthentication = null
+                    current.connected = true
+                    status = "Peer authenticated"
+                    publish()
                 }
             },
             interrupted = {
