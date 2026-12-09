@@ -487,5 +487,324 @@ class RelayAndDashboardSyncTests(unittest.IsolatedAsyncioTestCase):
             httpd.server_close()
 
 
+class ReviewRoundTwoTests(unittest.TestCase):
+    """Regression tests for the second PR #4 review (commit 9f5d847)."""
+
+    def _service(self, provider: str, allow_fb: bool = True) -> "translator.TranslatorService":
+        return translator.TranslatorService(
+            translator.TranslationConfig(provider=provider, allow_offline_fallback=allow_fb)
+        )
+
+    def test_google_free_timeout_never_sends_text_to_mymemory(self):
+        for allow_fb in (True, False):
+            svc = self._service("google_free", allow_fb)
+            urls: list[str] = []
+
+            def fake_http(url, **_kw):
+                urls.append(url)
+                raise TimeoutError("simulated google timeout")
+
+            with mock.patch.object(svc, "_http_json", side_effect=fake_http):
+                res = svc.translate_sync("Hello", sender="phone")
+            self.assertEqual(len(urls), 1, urls)
+            self.assertIn("translate.googleapis.com", urls[0])
+            self.assertFalse(any("mymemory" in u for u in urls))
+            if allow_fb:
+                self.assertEqual(res.provider, "offline")  # local dictionary, no network
+                self.assertEqual(res.status, "ok")
+            else:
+                self.assertEqual(res.status, "error")
+                self.assertEqual(res.translated_text, "Hello")
+
+    def test_input_cap_marks_partial_translation(self):
+        text = "a" * 5400
+        for provider, cap in (("google_free", 4000), ("mymemory", 1800)):
+            svc = self._service(provider)
+            sent: list[str] = []
+
+            def fake_http(url, **_kw):
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["q"][0]
+                sent.append(q)
+                if "mymemory" in url:
+                    return {"responseStatus": 200, "responseData": {"translatedText": "번역"}}
+                return [[["번역", q, None, None]]]
+
+            hub = translator.TranslationHub(service=svc)
+            with mock.patch.object(svc, "_http_json", side_effect=fake_http):
+                _, rec = hub.submit_sync({"msg_id": f"cap-{provider}", "sender": "laptop", "text": text})
+            self.assertEqual(len(sent[0].encode("utf-8")), cap)
+            self.assertEqual(rec["provider"], provider)
+            self.assertTrue(rec["translation_partial"])
+            self.assertEqual(rec["translated_input_bytes"], cap)
+
+        # Short text is not partial
+        svc = self._service("google_free")
+        with mock.patch.object(svc, "_http_json", return_value=[[["안녕", "hi", None, None]]]):
+            res = svc.translate_sync("hi", sender="laptop")
+        self.assertFalse(res.partial)
+
+    def test_clear_during_inflight_translation_does_not_restore_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            svc = self._service("offline")
+            hub = translator.TranslationHub(service=svc, export_path=tx_path)
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_hook(text, src, dst):
+                entered.set()
+                release.wait(3)
+                return "번역된 비밀"
+
+            svc.custom_hook = slow_hook
+            errors: list[Exception] = []
+
+            def worker():
+                try:
+                    hub.submit_sync({"msg_id": "inflight-1", "sender": "laptop", "text": "삭제될 원문"},
+                                    origin="passive_wire")
+                except ValueError as exc:
+                    errors.append(exc)
+
+            t = threading.Thread(target=worker)
+            t.start()
+            self.assertTrue(entered.wait(2))
+            hub.clear_history()
+            release.set()
+            t.join(3)
+
+            disk = tx_path.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(disk)["items"], [])
+            self.assertNotIn("삭제될 원문", disk)
+            self.assertEqual(hub.snapshot()["items"], [])
+            self.assertTrue(errors and "discarded_after_clear" in str(errors[0]))
+            self.assertIsNone(hub.guard._completed["inflight-1"][1])  # plaintext-free tombstone
+
+            # Encrypted observation stamped before a clear is also discarded
+            gen = hub.clear_generation()
+            hub.clear_history()
+            self.assertIsNone(hub.record_encrypted_wire_item(
+                msg_id="enc-old", sender="phone", wire_mode="AES256GCM", data_bytes=8, clear_generation=gen))
+            self.assertEqual(json.loads(tx_path.read_text(encoding="utf-8"))["items"], [])
+
+    def test_delayed_dashboard_file_read_does_not_restore_cleared_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            relay_hub = translator.TranslationHub(service=self._service("offline"), export_path=tx_path)
+            relay_hub.submit_sync({"msg_id": "old-1", "sender": "laptop", "text": "지워야 할 원문"})
+            stale_file = tx_path.read_text(encoding="utf-8")
+
+            dash = translator.TranslationHub(service=self._service("offline"))
+
+            def clear_while_reading():
+                # Dashboard 'clear' arrives after the file was read but before it is applied.
+                rev = relay_hub.clear_history()
+                dash.clear_history(rev, relay_hub.instance_id)
+
+            dash._ingest_read_hook = clear_while_reading
+            self.assertEqual(dash.ingest_relay_file(tx_path), 0)
+            dash._ingest_read_hook = None
+            self.assertEqual(dash.snapshot()["items"], [])
+
+            # An older revision written back (stale reader / late replace) is rejected outright.
+            tx_path.write_text(stale_file, encoding="utf-8")
+            self.assertEqual(dash.ingest_relay_file(tx_path), 0)
+            self.assertEqual(dash.snapshot()["items"], [])
+
+            # A relay restart (new instance, revision restarts at 0) is still accepted.
+            fresh_relay = translator.TranslationHub(service=self._service("offline"), export_path=tx_path)
+            fresh_relay.submit_sync({"msg_id": "new-1", "sender": "phone", "text": "Hello"})
+            self.assertEqual(dash.ingest_relay_file(tx_path), 1)
+            self.assertEqual([i["msg_id"] for i in dash.snapshot()["items"]], ["new-1"])
+
+    def test_clear_scrubs_cache_when_translation_has_already_appended(self):
+        hub = translator.TranslationHub(service=self._service("offline"))
+        appended, resume = threading.Event(), threading.Event()
+        append = hub._append_and_export
+
+        def pause_after_append(*args, **kwargs):
+            result = append(*args, **kwargs)
+            appended.set()
+            resume.wait(3)
+            return result
+
+        with mock.patch.object(hub, "_append_and_export", side_effect=pause_after_append):
+            worker = threading.Thread(target=hub.submit_sync, args=(
+                {"msg_id": "cache-race", "sender": "laptop", "text": "secret"},))
+            worker.start()
+            try:
+                self.assertTrue(appended.wait(2))
+                hub.clear_history()
+            finally:
+                resume.set()
+                worker.join(3)
+        self.assertEqual(hub.snapshot()["items"], [])
+        self.assertIsNone(hub.guard._completed["cache-race"][1])
+
+    def test_peer_uid_lookup_parses_proc_net_tcp(self):
+        import dashboard
+
+        client = dashboard._proc_tcp_addr("127.0.0.1", 50000)
+        server = dashboard._proc_tcp_addr("127.0.0.1", 8765)
+        self.assertEqual(client, "0100007F:C350")
+        table = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            f"   0: {server} {client} 01 00000000:00000000 00:00000000 00000000  1000        0 1 1\n"
+            f"   1: {client} {server} 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n"
+            f"   2: {client} {server} 01 00000000:00000000 00:00000000 00000000  1001        0 2 1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "tcp"
+            proc.write_text(table)
+            self.assertEqual(dashboard.lookup_peer_uid("127.0.0.1", 50000, 8765, proc), 1001)
+            self.assertIsNone(dashboard.lookup_peer_uid("127.0.0.1", 50001, 8765, proc))
+
+
+class ReviewRoundTwoAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_clear_does_not_acknowledge_failed_disk_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            hub = translator.TranslationHub(export_path=tx_path)
+            server = translator.RelayControlServer(hub, tx_path.parent)
+            await server.start()
+            try:
+                hub.submit_sync({"msg_id": "before-clear", "sender": "laptop", "text": "secret"})
+                with mock.patch.object(translator.os, "replace", side_effect=PermissionError("denied")):
+                    with self.assertRaisesRegex(ValueError, "denied"):
+                        await asyncio.to_thread(
+                            translator.relay_control_request, tx_path, {"action": "clear"})
+                self.assertEqual(list(tx_path.parent.glob(".translations.json.*.tmp")), [])
+                self.assertEqual(hub.snapshot()["items"], [])
+            finally:
+                await server.stop()
+
+    async def test_control_server_start_is_serialized_and_stop_leaves_no_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "private"
+            cfg = relay.Settings("lab", "127.0.0.1", "127.0.0.1", 43123, 43124)
+            app = relay.Relay(cfg, Path(tmp) / "status.json", translations=base / "translations.json")
+            # Constructing inside a running loop must not start a listener by itself.
+            await asyncio.sleep(0)
+            self.assertFalse(app.control_server.is_listening)
+            await asyncio.gather(app.start_control(), app.start_control(), app.control_server.start())
+            self.assertEqual(app.control_server.listeners_opened, 1)
+            await app.stop()
+            self.assertFalse(app.control_server.is_listening)
+            self.assertFalse((base / "control.sock").exists())
+            self.assertFalse((base / "control.json").exists())
+
+    async def test_control_status_has_no_history_and_survives_1mib_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            hub = translator.TranslationHub(
+                service=translator.TranslatorService(translator.TranslationConfig(provider="offline")),
+                export_path=tx_path,
+            )
+            server = translator.RelayControlServer(hub, tx_path.parent)
+            await server.start()
+            try:
+                big = "x" * translator.MAX_TEXT_SIZE
+                await asyncio.to_thread(hub.submit_sync, {"msg_id": "big-1", "sender": "laptop", "text": big},
+                                        origin="passive_wire")
+                st = await asyncio.to_thread(translator.relay_control_request, tx_path, {"action": "status"})
+                self.assertIsInstance(st, dict)
+                self.assertNotIn("items", st)
+                self.assertEqual(st["stats"]["history_count"], 1)
+                self.assertEqual(st["instance_id"], hub.instance_id)
+                self.assertIn("provider", st["config"])
+            finally:
+                await server.stop()
+
+
+class DashboardAccessAndFailureTests(unittest.TestCase):
+    def setUp(self):
+        import dashboard
+
+        self.dashboard = dashboard
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tx_path = Path(self.tmp.name) / "private" / "translations.json"
+        self.env = mock.patch.dict(os.environ, {"ULAB_TRANSLATIONS_PATH": str(self.tx_path)})
+        self.env.start()
+        dashboard.TRANSLATION_HUB = translator.TranslationHub(
+            service=translator.TranslatorService(translator.TranslationConfig(provider="offline"))
+        )
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Page)
+        self.base = f"http://127.0.0.1:{self.httpd.server_port}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _get(self, path):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=4) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, err.read()
+
+    def _post(self, path, token, payload):
+        req = urllib.request.Request(
+            self.base + path, data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "X-ULAB-Token": token, "Origin": self.base},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            with err:
+                body = err.read().decode("utf-8")
+                return err.code, (json.loads(body) if body.startswith("{") else {})
+
+    def test_other_local_account_gets_no_status_token_sse_or_api(self):
+        d = self.dashboard
+        with mock.patch.object(d, "ENFORCE_PEER_UID", True), mock.patch.object(d, "OPERATOR_UID", 1000):
+            with mock.patch.object(d, "PEER_UID_LOOKUP", return_value=1001):
+                for path in ("/api/status", "/api/translate/events", "/"):
+                    self.assertEqual(self._get(path)[0], 403, path)
+                self.assertEqual(self._post("/api/translate/clear", d.TOKEN, {})[0], 403)
+            with mock.patch.object(d, "PEER_UID_LOOKUP", return_value=None):
+                self.assertEqual(self._get("/api/status")[0], 403)  # fail closed
+            with mock.patch.object(d, "PEER_UID_LOOKUP", return_value=1000):
+                code, body = self._get("/api/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)["token"], d.TOKEN)
+
+    def test_rules_and_clear_report_failure_when_relay_did_not_apply(self):
+        d = self.dashboard
+        code, body = self._get("/api/status")
+        status = json.loads(body)
+        self.assertFalse(status["translation"]["relay_synced"])
+        token = status["token"]
+
+        code, out = self._post("/api/translate/rules", token, {"auto_lang_rules": "en:ja"})
+        self.assertEqual(code, 503)
+        self.assertFalse(out["ok"])
+        self.assertFalse(out["relay_synced"])
+        self.assertEqual(d.TRANSLATION_HUB.service.config.auto_lang_rules["en"], "ko")  # unchanged
+
+        self.tx_path.parent.mkdir(parents=True, exist_ok=True)
+        self.tx_path.write_text('{"items":[{"msg_id":"x","text":"남은 원문"}]}', encoding="utf-8")
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            code, out = self._post("/api/translate/clear", token, {})
+        self.assertEqual(code, 503)
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["value"]["relay_file_left"])
+        self.assertIn("다시 표시될 수 있습니다", out["error"])
+
+    def test_test_input_checks_the_applied_provider_before_sending(self):
+        d = self.dashboard
+        payload = {"msg_id": "stale-form", "sender": "laptop", "text": "Hello",
+                   "expected_provider": "offline"}
+        cfg = translator.TranslationConfig(provider="google_free").to_public_dict()
+        with mock.patch.object(translator, "relay_control_request", return_value={"config": cfg}):
+            with mock.patch.object(d.TRANSLATION_HUB.service, "_http_json") as network:
+                code, _ = self._post("/api/translate", d.TOKEN, payload)
+                self.assertEqual(code, 409)
+                network.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

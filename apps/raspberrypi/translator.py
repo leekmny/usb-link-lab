@@ -698,6 +698,15 @@ class TranslationResult:
     latency_ms: float
     status: str = "ok"
     error: str | None = None
+    # True when the selected provider only received (and translated) a prefix of the text.
+    partial: bool = False
+    translated_input_bytes: int | None = None
+
+
+# Per-request input caps of the keyless web endpoints. Text beyond the cap is not sent and
+# not translated; results are flagged as partial instead of silently dropping the tail.
+GOOGLE_FREE_MAX_INPUT_BYTES = 4000
+MYMEMORY_MAX_INPUT_BYTES = 1800
 
 
 class TranslatorService:
@@ -796,9 +805,15 @@ class TranslatorService:
         sender: str = "laptop",
         source_lang: str = "auto",
         target_lang: str = "auto",
+        expected_provider: str | None = None,
     ) -> TranslationResult:
         t0 = time.perf_counter()
         resolved_src, resolved_dst, detected = self.resolve_languages(text, sender, source_lang, target_lang)
+        with self._lock:
+            provider = normalize_provider(self.config.provider)
+            allow_fallback = self.config.allow_offline_fallback
+        if expected_provider is not None and expected_provider != provider:
+            raise ValueError("번역 백엔드가 변경되었습니다. 현재 설정을 확인하세요.")
 
         if not text or not text.strip():
             return TranslationResult(
@@ -818,16 +833,18 @@ class TranslatorService:
                     resolved_src, resolved_dst, detected, out, "custom_hook",
                     round((time.perf_counter() - t0) * 1000, 2), "ok",
                 )
-            out, used = self._dispatch(text, resolved_src, resolved_dst)
+            out, used, sent_bytes = self._dispatch(text, resolved_src, resolved_dst, provider, allow_fallback)
+            total_bytes = len(text.encode("utf-8"))
+            partial = sent_bytes is not None and sent_bytes < total_bytes
             return TranslationResult(
                 resolved_src, resolved_dst, detected, out, used,
                 round((time.perf_counter() - t0) * 1000, 2), "ok",
+                partial=partial,
+                translated_input_bytes=sent_bytes if partial else None,
             )
         except Exception as exc:
-            with self._lock:
-                prov = self.config.provider
             return TranslationResult(
-                resolved_src, resolved_dst, detected, text, prov,
+                resolved_src, resolved_dst, detected, text, provider,
                 round((time.perf_counter() - t0) * 1000, 2), "error",
                 f"{type(exc).__name__}: {exc}",
             )
@@ -848,38 +865,32 @@ class TranslatorService:
             target_lang=target_lang,
         )
 
-    def _dispatch(self, text: str, src: str, dst: str) -> tuple[str, str]:
-        with self._lock:
-            mode = normalize_provider(self.config.provider)
-            allow_fb = self.config.allow_offline_fallback
-
+    def _dispatch(self, text: str, src: str, dst: str, mode: str, allow_fb: bool) -> tuple[str, str, int | None]:
+        """
+        Send text ONLY to the single provider the operator selected (and consented to).
+        There is no cross-provider fallback between external services; the only fallback
+        is the local offline dictionary, which performs no network I/O.
+        Returns (translated_text, provider_used, input_bytes_sent_or_None_if_full).
+        """
         if mode == "offline":
-            return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
+            return OfflineDictionaryTranslator.translate(text, src, dst), "offline", None
         if mode == "openai":
-            return self._call_openai(text, src, dst), "openai"
+            return self._call_openai(text, src, dst), "openai", None
         if mode == "deepl":
-            return self._call_deepl(text, src, dst), "deepl"
+            return self._call_deepl(text, src, dst), "deepl", None
         if mode == "google":
-            return self._call_google_cloud(text, src, dst), "google"
-        if mode == "mymemory":
+            return self._call_google_cloud(text, src, dst), "google", None
+        if mode in ("mymemory", "google_free"):
+            call = self._call_mymemory if mode == "mymemory" else self._call_google_free
             try:
-                return self._call_mymemory(text, src, dst), "mymemory"
+                out, sent = call(text, src, dst)
+                return out, mode, sent
             except Exception:
                 if allow_fb:
-                    return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
+                    return OfflineDictionaryTranslator.translate(text, src, dst), "offline", None
                 raise
-        if mode == "google_free":
-            try:
-                return self._call_google_free(text, src, dst), "google_free"
-            except Exception:
-                try:
-                    return self._call_mymemory(text, src, dst), "mymemory"
-                except Exception:
-                    if allow_fb:
-                        return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
-                    raise
 
-        return OfflineDictionaryTranslator.translate(text, src, dst), "offline"
+        return OfflineDictionaryTranslator.translate(text, src, dst), "offline", None
 
     def _http_json(
         self,
@@ -900,8 +911,8 @@ class TranslatorService:
         with urllib.request.urlopen(req, timeout=timeout or self.config.timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _call_mymemory(self, text: str, src: str, dst: str) -> str:
-        sample, _ = truncate_utf8_clean(text, 1800)
+    def _call_mymemory(self, text: str, src: str, dst: str) -> tuple[str, int]:
+        sample, _ = truncate_utf8_clean(text, MYMEMORY_MAX_INPUT_BYTES)
         qs = urllib.parse.urlencode({"q": sample, "langpair": f"{src}|{dst}"})
         payload = self._http_json(
             f"https://api.mymemory.translated.net/get?{qs}",
@@ -912,10 +923,10 @@ class TranslatorService:
         result = str((payload.get("responseData") or {}).get("translatedText") or "").strip()
         if not result or result.upper().startswith("MYMEMORY WARNING"):
             raise ValueError("empty or rate-limited mymemory result")
-        return result
+        return result, len(sample.encode("utf-8"))
 
-    def _call_google_free(self, text: str, src: str, dst: str) -> str:
-        sample, _ = truncate_utf8_clean(text, 4000)
+    def _call_google_free(self, text: str, src: str, dst: str) -> tuple[str, int]:
+        sample, _ = truncate_utf8_clean(text, GOOGLE_FREE_MAX_INPUT_BYTES)
         qs = urllib.parse.urlencode({"client": "gtx", "sl": src, "tl": dst, "dt": "t", "q": sample})
         payload = self._http_json(
             f"https://translate.googleapis.com/translate_a/single?{qs}",
@@ -926,7 +937,7 @@ class TranslatorService:
         result = "".join(seg[0] for seg in payload[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)).strip()
         if not result:
             raise ValueError("empty google_free result")
-        return result
+        return result, len(sample.encode("utf-8"))
 
     def _call_openai(self, text: str, src: str, dst: str) -> str:
         if not self.config.openai_api_key:
@@ -1512,11 +1523,15 @@ class TranslationHub:
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._cleared_revision: int = 0
         self._last_ingested_clear_rev: int = -1
+        # Identifies this hub process; revisions are only comparable within one instance.
+        self.instance_id: str = uuid.uuid4().hex
+        self._relay_instance_id: str | None = None
         self.total_translated: int = 0
         self.total_encrypted_observed: int = 0
         self.total_errors: int = 0
-        # Optional test hook to inject delay inside _write_export_locked while verifying serialization
+        # Optional test hooks to inject delays while verifying serialization and clear races
         self._export_write_hook: Callable[[], None] | None = None
+        self._ingest_read_hook: Callable[[], None] | None = None
         if self.export_path is not None:
             ensure_private_dir(self.export_path.parent)
 
@@ -1545,7 +1560,7 @@ class TranslationHub:
             with suppress(queue.Full):
                 sub.put_nowait({"event": "resync_close"})
 
-    def _write_export_locked(self) -> None:
+    def _write_export_locked(self, *, required: bool = False) -> None:
         if self.export_path is None:
             return
         with self._lock:
@@ -1554,13 +1569,14 @@ class TranslationHub:
         cfg_dict = self.service.config.to_public_dict()
         payload = {
             "updated_utc": utc_now(),
+            "instance_id": self.instance_id,
             "cleared_revision": clear_rev,
             "config": cfg_dict,
             "items": snapshot_items,
         }
+        tmp = self.export_path.parent / f".{self.export_path.name}.{uuid.uuid4().hex}.tmp"
         try:
             ensure_private_dir(self.export_path.parent)
-            tmp = self.export_path.parent / f".{self.export_path.name}.{uuid.uuid4().hex}.tmp"
             tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
             apply_private_permissions(tmp, is_socket=False)
             if self._export_write_hook is not None:
@@ -1568,59 +1584,102 @@ class TranslationHub:
             os.replace(tmp, self.export_path)
             apply_private_permissions(self.export_path, is_socket=False)
         except OSError:
-            pass
+            if required:
+                raise
+        finally:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
     def export_state(self) -> None:
         with self._export_lock:
             self._write_export_locked()
 
-    def _append_and_export(self, record: dict[str, Any]) -> None:
+    def clear_generation(self) -> int:
+        """Current clear generation. Work started under an older generation must not be stored."""
+        with self._lock:
+            return self._cleared_revision
+
+    def _append_and_export(self, record: dict[str, Any], generation: int | None = None) -> bool:
+        """
+        Append a record unless a clear happened after the work began (generation mismatch).
+        The check and the append/export run under the same export lock as clear_history(),
+        so a clear can never interleave between the check and the file write.
+        """
         with self._export_lock:
             with self._lock:
-                self._history.append(record)
-                self._broadcast_event_locked(record)
+                if generation is not None and generation != self._cleared_revision:
+                    return False
+                self._append_record_locked(record)
             self._write_export_locked()
+            return True
+
+    def _append_record_locked(self, record: dict[str, Any]) -> None:
+        self.guard.commit(record["msg_id"], record)
+        self._history.append(record)
+        if record.get("status") == "encrypted":
+            self.total_encrypted_observed += 1
+        else:
+            self.total_translated += 1
+            if record.get("status") == "error":
+                self.total_errors += 1
+        self._broadcast_event_locked({
+            **record, "instance_id": self.instance_id, "cleared_revision": self._cleared_revision,
+        })
+
+    def _discard_stale(self, msg_id: str) -> None:
+        # Keep only a plaintext-free tombstone so the deleted item is never re-collected.
+        self.guard.commit(msg_id, None)
+
+    def _note_relay_cleared_revision_locked(self, relay_rev: Any, relay_instance: Any) -> None:
+        """Remember the relay's clear revision so older relay snapshots are rejected as stale."""
+        if isinstance(relay_instance, str) and relay_instance != self._relay_instance_id:
+            self._relay_instance_id = relay_instance
+            self._last_ingested_clear_rev = -1
+        if isinstance(relay_rev, int) and relay_rev > self._last_ingested_clear_rev:
+            self._last_ingested_clear_rev = relay_rev
 
     def ingest_relay_file(self, path: Path) -> int:
+        generation = self.clear_generation()
         if not path.is_file():
             return 0
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return 0
+        if self._ingest_read_hook is not None:
+            self._ingest_read_hook()
+        try:
+            payload = json.loads(raw_text)
+        except ValueError:
             return 0
         if not isinstance(payload, dict):
             return 0
 
-        relay_cfg = payload.get("config")
-        if isinstance(relay_cfg, dict):
-            self.service.apply_config_snapshot(relay_cfg)
-
-        clear_rev = payload.get("cleared_revision")
-        if isinstance(clear_rev, int) and clear_rev > self._last_ingested_clear_rev:
-            if self._last_ingested_clear_rev >= 0:
-                self.clear_history()
-            self._last_ingested_clear_rev = clear_rev
-
         items = payload.get("items")
         if not isinstance(items, list):
             return 0
-        added = 0
-        for rec in items:
-            if not isinstance(rec, dict):
-                continue
-            mid = str(rec.get("msg_id") or "").strip()
-            if not mid or self.guard.has_seen(mid):
-                continue
-            self.guard.commit(mid, rec)
+        relay_instance = payload.get("instance_id")
+        clear_rev = payload.get("cleared_revision")
+        with self._export_lock:
             with self._lock:
-                if rec.get("status") == "encrypted":
-                    self.total_encrypted_observed += 1
-                else:
-                    self.total_translated += 1
-                    if rec.get("status") == "error":
-                        self.total_errors += 1
-            self._append_and_export(rec)
-            added += 1
+                if generation != self._cleared_revision:
+                    return 0
+                same_instance = not isinstance(relay_instance, str) or relay_instance == self._relay_instance_id
+                if same_instance and isinstance(clear_rev, int):
+                    if clear_rev < self._last_ingested_clear_rev:
+                        return 0
+                    if 0 <= self._last_ingested_clear_rev < clear_rev:
+                        self._clear_history_locked()
+                self._note_relay_cleared_revision_locked(clear_rev, relay_instance)
+                added = 0
+                for rec in items:
+                    if not isinstance(rec, dict):
+                        continue
+                    mid = rec.get("msg_id")
+                    if not isinstance(mid, str) or not mid.strip() or self.guard.has_seen(mid):
+                        continue
+                    self._append_record_locked(rec)
+                    added += 1
         return added
 
     def record_encrypted_wire_item(
@@ -1631,9 +1690,11 @@ class TranslationHub:
         wire_mode: str,
         data_bytes: int,
         timestamp: str | None = None,
+        clear_generation: int | None = None,
     ) -> dict[str, Any] | None:
         if self.guard.has_seen(msg_id):
             return None
+        generation = self.clear_generation() if clear_generation is None else clear_generation
         record = {
             "msg_id": msg_id,
             "sender": sender,
@@ -1658,10 +1719,9 @@ class TranslationHub:
             "duplicate_blocked": False,
             "event": "translated_message",
         }
-        self.guard.commit(msg_id, record)
-        with self._lock:
-            self.total_encrypted_observed += 1
-        self._append_and_export(record)
+        if not self._append_and_export(record, generation):
+            self._discard_stale(msg_id)
+            return None
         return record
 
     def submit_sync(
@@ -1672,7 +1732,12 @@ class TranslationHub:
         wire_mode: str = "DIRECT",
         origin: str = "dashboard_input",
         allow_empty: bool = False,
+        clear_generation: int | None = None,
+        expected_provider: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
+        # Generation is captured when the observation/request arrived, before the (possibly
+        # slow) translation starts. If a clear happens meanwhile, the result is discarded.
+        generation = self.clear_generation() if clear_generation is None else clear_generation
         allowed, reason_or_id, cached = self.guard.inspect_and_claim(payload, bound_role=bound_role)
         if not allowed:
             if cached is not None:
@@ -1712,6 +1777,7 @@ class TranslationHub:
                 sender=sender,
                 source_lang=src_lang,
                 target_lang=dst_lang,
+                expected_provider=expected_provider,
             )
             record = {
                 "msg_id": reason_or_id,
@@ -1731,18 +1797,17 @@ class TranslationHub:
                 "content_authenticity": authenticity,
                 "truncated": was_truncated,
                 "original_bytes": orig_bytes,
+                "translation_partial": res.partial,
+                "translated_input_bytes": res.translated_input_bytes,
                 "status": res.status,
                 "error": res.error,
                 "is_translated": True,
                 "duplicate_blocked": False,
                 "event": "translated_message",
             }
-            self.guard.commit(reason_or_id, record)
-            with self._lock:
-                self.total_translated += 1
-                if res.status == "error":
-                    self.total_errors += 1
-            self._append_and_export(record)
+            if not self._append_and_export(record, generation):
+                self._discard_stale(reason_or_id)
+                raise ValueError("discarded_after_clear")
             return True, record
         except Exception:
             self.guard.release(reason_or_id)
@@ -1756,6 +1821,7 @@ class TranslationHub:
         wire_mode: str = "DIRECT",
         origin: str = "dashboard_input",
         allow_empty: bool = False,
+        clear_generation: int | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         return await asyncio.to_thread(
             self.submit_sync,
@@ -1764,19 +1830,45 @@ class TranslationHub:
             wire_mode=wire_mode,
             origin=origin,
             allow_empty=allow_empty,
+            clear_generation=clear_generation,
         )
 
-    def clear_history(self) -> int:
+    def _clear_history_locked(self) -> int:
+        existing_ids = [str(item.get("msg_id") or "") for item in self._history]
+        self._history.clear()
+        self._cleared_revision += 1
+        self.guard.scrub_plaintext(existing_ids)
+        self._broadcast_event_locked({
+            "event": "cleared", "instance_id": self.instance_id, "cleared_revision": self._cleared_revision,
+        })
+        return self._cleared_revision
+
+    def clear_history(self, relay_rev: Any = None, relay_instance: Any = None) -> int:
         with self._export_lock:
             with self._lock:
-                existing_ids = [str(item.get("msg_id") or "") for item in self._history]
-                self._history.clear()
-                self._cleared_revision += 1
-                rev = self._cleared_revision
-                self._broadcast_event_locked({"event": "cleared", "cleared_revision": rev})
-            self.guard.scrub_plaintext(existing_ids)
-            self._write_export_locked()
+                self._note_relay_cleared_revision_locked(relay_rev, relay_instance)
+                rev = self._clear_history_locked()
+            self._write_export_locked(required=True)
             return rev
+
+    def control_status(self) -> dict[str, Any]:
+        """Small, bounded status for the control socket: config and counters only, never history."""
+        with self._lock:
+            clear_rev = self._cleared_revision
+            stats = {
+                "total_translated": self.total_translated,
+                "total_encrypted_observed": self.total_encrypted_observed,
+                "total_errors": self.total_errors,
+                "history_count": len(self._history),
+                "history_limit": self.history_limit,
+            }
+        return {
+            "instance_id": self.instance_id,
+            "cleared_revision": clear_rev,
+            "stats": stats,
+            "loop_guard": self.guard.stats(),
+            "config": self.service.config.to_public_dict(),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -1790,6 +1882,7 @@ class TranslationHub:
                 "history_limit": self.history_limit,
             }
         return {
+            "instance_id": self.instance_id,
             "cleared_revision": clear_rev,
             "items": items,
             "stats": stats,
@@ -1812,11 +1905,18 @@ class RelayControlServer:
         self._secret = secrets.token_urlsafe(32)
         self._server: asyncio.AbstractServer | None = None
         self._ready = asyncio.Event()
+        # Serializes start()/stop() so concurrent callers can never open two listeners.
+        self._lifecycle_lock = asyncio.Lock()
+        self.listeners_opened = 0
 
     async def start(self) -> None:
-        if self._server is not None:
-            self._ready.set()
-            return
+        async with self._lifecycle_lock:
+            if self._server is not None:
+                self._ready.set()
+                return
+            await self._start_locked()
+
+    async def _start_locked(self) -> None:
         ensure_private_dir(self.base_dir)
         if hasattr(socket, "AF_UNIX") and os.name == "posix":
             with suppress(OSError):
@@ -1831,22 +1931,29 @@ class RelayControlServer:
             apply_private_permissions(tmp, is_socket=False)
             os.replace(tmp, self.tcp_meta_path)
             apply_private_permissions(self.tcp_meta_path, is_socket=False)
-        self.hub.export_state()
+        self.listeners_opened += 1
+        await asyncio.to_thread(self.hub.export_state)
         self._ready.set()
+
+    @property
+    def is_listening(self) -> bool:
+        return self._server is not None
 
     async def wait_ready(self) -> None:
         await self._ready.wait()
 
     async def stop(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            with suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
-        with suppress(OSError):
-            self.sock_path.unlink(missing_ok=True)
-        with suppress(OSError):
-            self.tcp_meta_path.unlink(missing_ok=True)
+        async with self._lifecycle_lock:
+            if self._server is not None:
+                self._server.close()
+                with suppress(Exception):
+                    await self._server.wait_closed()
+                self._server = None
+            self._ready.clear()
+            with suppress(OSError):
+                self.sock_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                self.tcp_meta_path.unlink(missing_ok=True)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -1862,7 +1969,9 @@ class RelayControlServer:
 
             action = req.get("action")
             if action == "status":
-                val: Any = self.hub.snapshot()
+                # Config and counters only. History stays in the private file the dashboard
+                # already reads, so a long (1 MiB) transfer can never overflow this reply.
+                val: Any = self.hub.control_status()
             elif action == "rules":
                 payload = req.get("payload")
                 if not isinstance(payload, dict):
@@ -1875,7 +1984,7 @@ class RelayControlServer:
                 await asyncio.to_thread(self.hub.export_state)
             elif action == "clear":
                 rev = await asyncio.to_thread(self.hub.clear_history)
-                val = {"cleared_revision": rev}
+                val = {"cleared_revision": rev, "instance_id": self.hub.instance_id}
             else:
                 raise ValueError("unsupported control action")
             reply = {"ok": True, "value": val}

@@ -58,6 +58,7 @@ async def main():
     up = await asyncio.start_server(lambda r, w: up_q.put_nowait((r, w)), "127.0.0.1", 0)
     cfg = relay.Settings("lab", "127.0.0.1", "127.0.0.1", 43123, up.sockets[0].getsockname()[1])
     app = relay.Relay(cfg, Path(tmp.name) / "status.json", half_close_timeout=0.5, translations=tx_path)
+    app.translation_hub.service._http_json = lambda *args, **kwargs: [[["mock translated"]]]
     await app.start_control()
     front = await asyncio.start_server(app.accept, "127.0.0.1", 0)
     front_port = front.sockets[0].getsockname()[1]
@@ -120,14 +121,18 @@ async def main():
             dashboard.TRANSLATION_HUB = translator.TranslationHub()
             dashboard.TRANSLATION_HUB.ingest_relay_file(tx_path)
             print(json.dumps({"ok": True, "items": len(dashboard.TRANSLATION_HUB.snapshot()["items"])}), flush=True)
+        elif op == "stop_control":
+            await app.control_server.stop()
+            print(json.dumps({"ok": True}), flush=True)
         elif op == "quit":
             break
 
-    httpd.shutdown()
+    await asyncio.to_thread(httpd.shutdown)
     httpd.server_close()
     front.close()
     up.close()
     await app.stop()
+    await asyncio.gather(front.wait_closed(), up.wait_closed())
     tmp.cleanup()
 
 asyncio.run(main())
@@ -303,8 +308,22 @@ asyncio.run(main())
       assert.ok(mode3Text.includes("ありがとうございます"));
 
       // Clear history -> purges DOM, relay file, and survives simulated dashboard restart
+      let releaseStaleStatus, staleStatusReady;
+      const staleStatusGate = new Promise(resolve => { releaseStaleStatus = resolve; });
+      const waitingForStaleStatus = new Promise(resolve => { staleStatusReady = resolve; });
+      await livePage.route("**/api/status", async route => {
+        const staleResponse = await route.fetch();
+        staleStatusReady();
+        await staleStatusGate;
+        await route.fulfill({ response: staleResponse });
+      }, { times: 1 });
+      await waitingForStaleStatus;
       await livePage.locator("#tx-clear").click();
       await livePage.waitForFunction(() => document.querySelectorAll(".tx-card").length === 0);
+      releaseStaleStatus();
+      await livePage.waitForFunction(() => !fetching);
+      assert.equal(await livePage.locator(".tx-card").count(), 0,
+        "a pre-clear HTTP snapshot must not restore deleted history");
       const afterRestart = await harness.call({ op: "restart_dashboard_hub" });
       assert.equal(afterRestart.items, 0);
       await livePage.reload();
@@ -324,6 +343,29 @@ asyncio.run(main())
       });
       assert.equal(await livePage.locator(".tx-card").count(), 100);
       assert.equal(await livePage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+      await livePage.locator("#tx-rules-box > summary").click();
+      await livePage.locator("#tx-provider").selectOption("google_free");
+      await livePage.locator("#tx-external-consent").check();
+      await livePage.locator("#tx-save-rules").click();
+      await livePage.waitForFunction(() =>
+        document.querySelector("#tx-scope-note").textContent.includes("현재 적용: google_free")
+      );
+      await harness.call({ op: "wire_send", mode: 3, direction: "c2s", item_hex: "ee".repeat(16), text: "hello ".repeat(901) });
+      const partial = livePage.locator('.tx-card[data-msg-id="' + "ee".repeat(16) + '"] .tx-partial');
+      await partial.waitFor();
+      assert.match(await partial.innerText(), /부분 번역/);
+
+      await livePage.locator("#tx-provider").selectOption("offline");
+      assert.match(await livePage.locator("#tx-scope-note").innerText(), /현재 적용: google_free/);
+      assert.equal(await livePage.locator("#tx-send").isDisabled(), true);
+      await harness.call({ op: "stop_control" });
+      await livePage.waitForFunction(() =>
+        document.querySelector("#tx-scope-note").textContent.includes("중계기 설정을 확인하지 못")
+      );
+      await livePage.locator("#tx-provider").selectOption("google_free");
+      assert.equal(await livePage.locator("#tx-send").isDisabled(), true,
+        "test input must be blocked when applied relay settings cannot be confirmed");
 
       await livePage.close();
     } finally {

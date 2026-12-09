@@ -77,18 +77,16 @@ class Relay:
         )
         self.translation_hub = None
         self.control_server = None
-        self._control_task = None
         try:
             svc = translator_service or translator.TranslatorService()
             if svc.config.warnings:
                 event("translator_config_warning", count=len(svc.config.warnings))
             self.translation_hub = translator.TranslationHub(
                 service=svc, export_path=self.translations_path)
+            # The control listener is started only by start_control() (called once from run()).
+            # RelayControlServer.start() is also serialized, so it can never open two listeners.
             self.control_server = translator.RelayControlServer(
                 self.translation_hub, self.translations_path.parent)
-            with suppress(RuntimeError):
-                loop = asyncio.get_running_loop()
-                self._control_task = loop.create_task(self.start_control())
         except Exception as exc:
             event("translator_degraded", reason=type(exc).__name__)
             self.translation_hub = None
@@ -110,7 +108,7 @@ class Relay:
         except Exception as exc:
             event("translator_control_unavailable", reason=type(exc).__name__)
 
-    async def _process_wire_observation(self, obs):
+    async def _process_wire_observation(self, obs, generation=None):
         if self.translation_hub is None:
             return
         with suppress(Exception):
@@ -122,6 +120,7 @@ class Relay:
                     wire_mode=obs["wire_mode"],
                     data_bytes=obs["data_bytes"],
                     timestamp=obs.get("timestamp"),
+                    clear_generation=generation,
                 )
             elif obs.get("kind") == "visible_text":
                 await self.translation_hub.submit_async(
@@ -138,12 +137,16 @@ class Relay:
                     wire_mode=obs["wire_mode"],
                     origin="passive_wire",
                     allow_empty=True,
+                    clear_generation=generation,
                 )
 
     def _schedule_wire_observation(self, obs):
         if self.stopping or self.translation_hub is None:
             return
-        task = asyncio.create_task(self._process_wire_observation(obs))
+        # Stamp the clear generation at observation time: a clear issued while this item
+        # is still being translated must discard the result instead of restoring it.
+        generation = self.translation_hub.clear_generation()
+        task = asyncio.create_task(self._process_wire_observation(obs, generation))
         self.translate_tasks.add(task)
         task.add_done_callback(self.translate_tasks.discard)
 
@@ -271,8 +274,6 @@ class Relay:
             for t in list(self.translate_tasks):
                 t.cancel()
             await asyncio.gather(*list(self.translate_tasks), return_exceptions=True)
-        if self._control_task:
-            await asyncio.gather(self._control_task, return_exceptions=True)
         if self.control_server is not None:
             await self.control_server.stop()
         self.publish()

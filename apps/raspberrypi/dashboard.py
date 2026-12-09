@@ -8,6 +8,8 @@ from pathlib import Path
 import queue
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -22,6 +24,7 @@ import ulab_capture as cap
 
 TOKEN = secrets.token_urlsafe(32)
 GUI_LOCK = threading.Lock()
+RELAY_CONFIG_LOCK = threading.Lock()
 gui_process = None
 cache = {}
 started = time.monotonic()
@@ -30,6 +33,49 @@ TRANSLATION_HUB = translator.TranslationHub()
 
 def relay_translations_path():
     return Path(os.environ.get("ULAB_TRANSLATIONS_PATH", "/run/ulab-relay/private/translations.json"))
+
+
+def _proc_tcp_addr(ip, port):
+    return "%08X:%04X" % (struct.unpack("<I", socket.inet_aton(ip))[0], port)
+
+
+def lookup_peer_uid(client_ip, client_port, server_port, proc_tcp=Path("/proc/net/tcp")):
+    """
+    Return the UID owning the client end of a loopback TCP connection to this dashboard,
+    using the kernel's /proc/net/tcp table. Returns None when it cannot be determined.
+    """
+    try:
+        local = _proc_tcp_addr(client_ip, int(client_port))
+        remote = _proc_tcp_addr("127.0.0.1", int(server_port))
+        for line in proc_tcp.read_text().splitlines()[1:]:
+            cols = line.split()
+            # sl local rem st tx:rx tr:when retrnsmt uid ...
+            if len(cols) > 7 and cols[1] == local and cols[2] == remote and cols[3] != "06":
+                return int(cols[7])
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
+def operator_uid_allowed(uid):
+    return uid is not None and OPERATOR_UID is not None and uid == OPERATOR_UID
+
+
+def peer_is_operator(client_address, server_port):
+    """
+    Only the desktop operator account that runs this user service may read translated text,
+    receive the control token, or use the API. Loopback is reachable by every local account,
+    so the peer's UID is checked on Linux (fail-closed). Non-Linux hosts are development only.
+    """
+    if not ENFORCE_PEER_UID:
+        return True
+    client_ip, client_port = client_address[0], client_address[1]
+    return operator_uid_allowed(PEER_UID_LOOKUP(client_ip, client_port, server_port))
+
+
+PEER_UID_LOOKUP = lookup_peer_uid
+ENFORCE_PEER_UID = sys.platform.startswith("linux")
+OPERATOR_UID = os.getuid() if hasattr(os, "getuid") else None
 
 
 def _relay_translation_watcher():
@@ -87,6 +133,16 @@ def graphical():
                 and shutil.which("wireshark"))
 
 
+def sync_relay_config(tx_path):
+    with RELAY_CONFIG_LOCK:
+        result = optional(lambda:translator.relay_control_request(tx_path,{"action":"status"},timeout=1.0))
+        config = result.get("config") if isinstance(result,dict) else None
+        if isinstance(config,dict):
+            TRANSLATION_HUB.service.apply_config_snapshot(config)
+            return config
+        return None
+
+
 def status():
     data = optional(lambda:json.loads(Path("/run/ulab-relay/status.json").read_text())) or {}
     gadget = optional(lambda:any("DEVTYPE=gadget" in p.read_text().splitlines() and
@@ -98,11 +154,10 @@ def status():
     capture = optional(lambda:cap.request_ctl({"action":"list"}))
     tx_path = relay_translations_path()
     optional(lambda:TRANSLATION_HUB.ingest_relay_file(tx_path))
-    relay_tx = optional(lambda:translator.relay_control_request(tx_path,{"action":"status"},timeout=1.0))
-    if isinstance(relay_tx,dict) and isinstance(relay_tx.get("config"),dict):
-        TRANSLATION_HUB.service.apply_config_snapshot(relay_tx["config"])
+    relay_cfg = sync_relay_config(tx_path)
     tx_snap = TRANSLATION_HUB.snapshot()
-    tx_snap["relay_synced"] = isinstance(relay_tx,dict)
+    tx_snap["relay_synced"] = relay_cfg is not None
+    tx_snap["config_source"] = "relay" if tx_snap["relay_synced"] else "dashboard_only"
     return {"relay":data,"health":{"temperature": optional(lambda:round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text())/1000,1)),
                   "memory_percent":optional(memory),"throttled":throttled,"iphone_usb":optional(phone),
                   "gadget_up":gadget,"service":proc,"iphone_mux":bool(mux) if mux is not None else None},
@@ -154,6 +209,9 @@ class Page(BaseHTTPRequestHandler):
     def host_ok(self):
         return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}")
 
+    def operator_ok(self):
+        return peer_is_operator(self.client_address, self.server.server_port)
+
     def headers_for(self, length, mime, code=200):
         self.send_response(code)
         self.send_header("Content-Type",mime)
@@ -166,10 +224,13 @@ class Page(BaseHTTPRequestHandler):
     def json(self,obj,code=200):
         raw = json.dumps(obj,ensure_ascii=False).encode()
         self.headers_for(len(raw),"application/json; charset=utf-8",code)
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except ConnectionError:
+            pass
 
     def do_GET(self):
-        if not self.host_ok():
+        if not self.host_ok() or not self.operator_ok():
             return self.send_error(403)
         path=urlsplit(self.path).path
         if path=="/api/status":
@@ -229,7 +290,9 @@ class Page(BaseHTTPRequestHandler):
             TRANSLATION_HUB.unsubscribe(sub)
 
     def do_POST(self):
-        if not self.host_ok() or not secrets.compare_digest(self.headers.get("X-ULAB-Token",""),TOKEN):
+        if not self.host_ok() or not self.operator_ok():
+            return self.send_error(403)
+        if not secrets.compare_digest(self.headers.get("X-ULAB-Token",""),TOKEN):
             return self.send_error(403)
         if self.headers.get("Origin") not in (None,"http://"+self.headers["Host"]):
             return self.send_error(403)
@@ -247,26 +310,53 @@ class Page(BaseHTTPRequestHandler):
                 open_gui(action,req)
                 val=None
             elif action=="translate":
+                relay_cfg=sync_relay_config(relay_translations_path())
+                if relay_cfg is None:
+                    return self.json({"ok":False,"error":"현재 중계기 설정을 확인하지 못했습니다."},503)
+                provider=req.get("expected_provider",relay_cfg["provider"])
+                if provider!=relay_cfg["provider"]:
+                    return self.json({"ok":False,"error":"번역 백엔드가 변경되었습니다. 현재 설정을 확인하세요."},409)
                 role=str(req.get("role") or "dashboard").strip().lower()
-                created, record=TRANSLATION_HUB.submit_sync(req,bound_role=role,origin="dashboard_input")
+                created, record=TRANSLATION_HUB.submit_sync(
+                    req,bound_role=role,origin="dashboard_input",expected_provider=provider)
                 val={"created":created,"message":record}
             elif action=="translate/rules":
                 tx_path=relay_translations_path()
-                relay_cfg=translator.relay_control_request(
-                    tx_path,{"action":"rules","payload":req,"require_consent":True})
-                if isinstance(relay_cfg,dict):
-                    TRANSLATION_HUB.service.apply_config_snapshot(relay_cfg)
-                    val={**relay_cfg,"relay_synced":True}
-                else:
-                    local_cfg=TRANSLATION_HUB.service.update_rules(req,require_consent_for_external=True)
-                    val={**local_cfg,"relay_synced":False}
+                with RELAY_CONFIG_LOCK:
+                    relay_cfg=translator.relay_control_request(
+                        tx_path,{"action":"rules","payload":req,"require_consent":True})
+                    if isinstance(relay_cfg,dict):
+                        TRANSLATION_HUB.service.apply_config_snapshot(relay_cfg)
+                if not isinstance(relay_cfg,dict):
+                    # Never report success (or change the dashboard-only config) when the
+                    # running relay did not confirm: the relay would keep its old rules.
+                    return self.json({"ok":False,"relay_synced":False,"applied":"none",
+                                      "error":"중계기에 적용하지 못했습니다 (제어 소켓 응답 없음). 기존 설정이 계속 사용됩니다."},503)
+                val={**relay_cfg,"relay_synced":True,"applied":"relay"}
             elif action=="translate/clear":
                 tx_path=relay_translations_path()
-                relay_cleared=translator.relay_control_request(tx_path,{"action":"clear"})
-                if relay_cleared is None and tx_path.is_file():
-                    optional(lambda:tx_path.unlink(missing_ok=True))
-                rev=TRANSLATION_HUB.clear_history()
-                val={"cleared_revision":rev,"relay_synced":relay_cleared is not None}
+                try:
+                    relay_cleared=translator.relay_control_request(tx_path,{"action":"clear"})
+                except ValueError:
+                    relay_cleared=None
+                if isinstance(relay_cleared,dict):
+                    rev=TRANSLATION_HUB.clear_history(
+                        relay_cleared.get("cleared_revision"),relay_cleared.get("instance_id"))
+                    val={"cleared_revision":rev,"relay_synced":True,"applied":"relay"}
+                else:
+                    rev=TRANSLATION_HUB.clear_history()
+                    removal_error=None
+                    try:
+                        tx_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        removal_error=type(exc).__name__
+                    file_left=tx_path.exists()
+                    detail=("원문 파일을 삭제하지 못해 중계기 재시작 또는 다음 갱신 때 다시 표시될 수 있습니다"
+                            +(f" ({removal_error})" if removal_error else "")) if file_left else \
+                           "원문 파일은 삭제했지만 실행 중인 중계기의 메모리 기록 삭제는 확인되지 않았습니다"
+                    return self.json({"ok":False,"relay_synced":False,"applied":"dashboard_only",
+                                      "value":{"cleared_revision":rev,"local_cleared":True,"relay_file_left":file_left},
+                                      "error":"중계기 기록 삭제를 확인하지 못했습니다. 대시보드 화면은 비웠습니다. "+detail+"."},503)
             else:
                 return self.send_error(404)
             return self.json({"ok":True,"value":val})

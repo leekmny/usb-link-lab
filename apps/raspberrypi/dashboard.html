@@ -165,8 +165,9 @@ button:disabled { background:var(--disabled); color:var(--weak); border-color:va
   <label class="field">번역 백엔드<select id="tx-provider"><option value="offline" selected>offline (로컬 오프라인 · 외부 전송 없음)</option><option value="google_free">google_free (외부 무료 웹 번역)</option><option value="mymemory">mymemory (외부 MyMemory 번역)</option><option value="openai">openai (외부 OpenAI API)</option><option value="deepl">deepl (외부 DeepL API)</option><option value="google">google (외부 Google Cloud API)</option></select></label>
   <label class="field">자동 규칙 (감지:목표)<input id="tx-rules" type="text" maxlength="120" value="ko:en,en:ko,ja:ko,zh:ko,default:ko"></label>
 </div>
-<p class="note" id="tx-scope-note">오프라인 로컬 사전 모드: USB 메시지 원문이 외부 네트워크로 전송되지 않습니다.</p>
-<label class="check" id="tx-consent-row" hidden><input id="tx-external-consent" type="checkbox">평문(Mode 0)·HMAC(Mode 3) 관측 원문과 입력 문구를 선택한 외부 번역 서버로 전송하는 데 동의합니다.</label>
+<p class="note" id="tx-scope-note">현재 적용된 번역 백엔드를 확인하는 중입니다.</p>
+<p class="note" id="tx-pending-note" hidden></p>
+<label class="check" id="tx-consent-row" hidden><input id="tx-external-consent" type="checkbox">평문(Mode 0)·HMAC(Mode 3) 관측 원문과 입력 문구를 선택한 외부 번역 서버 한 곳으로만 전송하는 데 동의합니다.</label>
 <div class="actions"><button id="tx-save-rules" type="button">규칙 적용</button><button id="tx-clear" type="button">번역 기록 비우기</button></div>
 </details>
 <div class="actions"><button class="primary" id="tx-send" type="submit">번역 전송</button></div>
@@ -182,26 +183,58 @@ const layers = {gadget:"Windows USB",loopback:"Pi 루프백",usbmon:"iPhone USB 
 const results = {complete:"저장됨",capturing:"수집 중",capture_error:"캡처 오류",interrupted:"중단됨"};
 const relayNames = {listening:"대기",connected:"연결 중",connecting:"연결 시도",stopping:"종료 중"};
 const endNames = {closed:"종료",cancelled:"취소",upstream_unavailable:"프록시 대기",transport_error:"연결 오류",progress_timeout:"시간 초과"};
-let data = null, busy = false, fetching = false, previous = null, rates = [null,null], key = "";
+let data = null, busy = false, fetching = null, previous = null, rates = [null,null], key = "";
 const MAX_TX_DOM = 100;
 const rows = new Map(), seenTx = new Set();
 let txSource = null, txRetryTimer = null, txRetries = 0, txConnected = false, txRulesSynced = false;
+let txHistoryInstance = null, txClearRevision = -1;
+const retiredHistoryInstances = new Set();
 const wireModeLabels = {PLAINTEXT:"평문 (Mode 0)",AES256GCM:"AES-GCM (Mode 1)",CHACHA20POLY1305:"ChaCha20 (Mode 2)",HMACSHA256:"HMAC-SHA256 (Mode 3)",DIRECT:"대시보드 직접 입력"};
+const providerNames = {offline:"offline (로컬)",google_free:"google_free",mymemory:"mymemory",openai:"openai",deepl:"deepl",google:"google"};
+// Notice and send button follow ONLY the provider the server confirmed (data.translation.config),
+// never the unapplied dropdown value: until "규칙 적용" succeeds, the old provider keeps being used.
+function appliedProvider() { return data?.translation?.config?.provider || null; }
 function txControls() {
   const ready = !!(data?.token && !busy);
-  const external = el("tx-provider").value !== "offline";
-  el("tx-consent-row").hidden = !external;
-  el("tx-scope-note").textContent = external
-    ? "외부 전송 범위: 평문(Mode 0)·HMAC(Mode 3) 패시브 관측 텍스트 원문과 대시보드 입력 문구가 선택한 외부 번역 서버로 전송됩니다. (AES-GCM·ChaCha20 암호화 항목은 전송되지 않음)"
-    : "오프라인 로컬 사전 모드: USB 메시지 원문이 외부 네트워크로 전송되지 않습니다.";
-  el("tx-send").disabled = !ready;
+  const applied = appliedProvider();
+  const selected = el("tx-provider").value;
+  const pending = !!applied && selected !== applied;
+  const selectedExternal = selected !== "offline";
+  const relaySynced = data?.translation?.relay_synced === true;
+  let note;
+  if (!relaySynced) note = "중계기 설정을 확인하지 못했습니다. 확인될 때까지 테스트 전송을 막습니다.";
+  else if (!applied) note = "현재 적용된 번역 백엔드를 확인하지 못했습니다. 확인될 때까지 테스트 전송을 막습니다.";
+  else if (applied !== "offline") note = "현재 적용: " + (providerNames[applied] || applied) + " — 외부 전송 범위: 평문(Mode 0)·HMAC(Mode 3) 패시브 관측 텍스트 원문과 대시보드 입력 문구가 이 서버 한 곳으로만 전송됩니다. (다른 외부 서버로 자동 전환하지 않으며, AES-GCM·ChaCha20 암호화 항목은 전송되지 않음)";
+  else note = "현재 적용: offline — 로컬 사전 모드: USB 메시지 원문이 외부 네트워크로 전송되지 않습니다.";
+  el("tx-scope-note").textContent = note;
+  el("tx-pending-note").hidden = !pending;
+  el("tx-pending-note").textContent = pending
+    ? "선택한 " + (providerNames[selected] || selected) + "는 아직 적용되지 않았습니다. '규칙 적용'이 성공할 때까지 현재 적용된 " + (providerNames[applied] || applied) + "가 계속 사용되며, 그동안 테스트 전송을 막습니다."
+    : "";
+  el("tx-consent-row").hidden = !(pending && selectedExternal);
+  el("tx-send").disabled = !ready || !relaySynced || !applied || pending;
   el("tx-clear").disabled = !ready;
-  el("tx-save-rules").disabled = !ready || (external && !el("tx-external-consent").checked);
+  el("tx-save-rules").disabled = !ready || (pending && selectedExternal && !el("tx-external-consent").checked);
 }
 function clearTranslationDOM() {
   seenTx.clear();
   el("tx-log").replaceChildren();
   el("tx-empty").hidden = false;
+}
+function acceptHistoryVersion({instance_id: instance, cleared_revision: revision}) {
+  if (!instance || !Number.isInteger(revision)) return true;
+  if (retiredHistoryInstances.has(instance)) return false;
+  if (instance !== txHistoryInstance) {
+    if (txHistoryInstance) retiredHistoryInstances.add(txHistoryInstance);
+    txHistoryInstance = instance;
+    txClearRevision = -1;
+  }
+  if (revision < txClearRevision) return false;
+  if (revision > txClearRevision) {
+    txClearRevision = revision;
+    clearTranslationDOM();
+  }
+  return true;
 }
 function pruneTranslationDOM(limit) {
   const log = el("tx-log"), capLimit = finite(limit) && limit > 0 ? limit : MAX_TX_DOM;
@@ -246,6 +279,12 @@ function appendTranslation(item, limit) {
     trunc.textContent = "미리보기 잘림 (UTF-8 보존)";
     badges.append(trunc);
   }
+  if (item.translation_partial) {
+    const part = document.createElement("span");
+    part.className = "tx-unauth tx-partial";
+    part.textContent = "부분 번역 · 앞 " + (finite(item.translated_input_bytes) ? item.translated_input_bytes.toLocaleString() + " B" : "일부") + "만 번역됨";
+    badges.append(part);
+  }
   const right = document.createElement("span");
   right.className = "tx-tag";
   if (isEnc) {
@@ -276,17 +315,14 @@ function appendTranslation(item, limit) {
   pruneTranslationDOM(limit ?? data?.translation?.stats?.history_limit);
   log.scrollTop = log.scrollHeight;
 }
-function renderTranslations(tx) {
+function renderTranslations(tx, replaceHistory = false) {
   txControls();
   if (!tx) return;
   const limit = tx.stats?.history_limit || MAX_TX_DOM;
-  if (Array.isArray(tx.items)) {
-    if (tx.items.length === 0 && seenTx.size > 0) {
-      clearTranslationDOM();
-    } else {
-      tx.items.slice(-limit).forEach(item => appendTranslation(item, limit));
-      pruneTranslationDOM(limit);
-    }
+  if (Array.isArray(tx.items) && acceptHistoryVersion(tx)) {
+    if (replaceHistory) clearTranslationDOM();
+    tx.items.slice(-limit).forEach(item => appendTranslation(item, limit));
+    pruneTranslationDOM(limit);
   }
   const st = tx.stats || {}, lg = tx.loop_guard || {}, cfg = tx.config || {};
   const streamTxt = txConnected ? "실시간 스트림" : "동기화 대기";
@@ -295,7 +331,7 @@ function renderTranslations(tx) {
     "암호화 " + (st.total_encrypted_observed || 0) + "건", "루프차단 " + (lg.blocked_total || 0) + "건"].join(" · ");
   if (!txRulesSynced && cfg.provider) {
     if ([...el("tx-provider").options].some(o => o.value === cfg.provider)) el("tx-provider").value = cfg.provider;
-    el("tx-external-consent").checked = cfg.provider !== "offline";
+    el("tx-external-consent").checked = false;
     if (cfg.auto_lang_rules_str) el("tx-rules").value = cfg.auto_lang_rules_str;
     txRulesSynced = true;
     txControls();
@@ -316,19 +352,19 @@ function connectTranslateStream() {
     es.onopen = () => { txConnected = true; txRetries = 0; };
     es.onmessage = ev => {
       try {
+        if (es !== txSource) return;
         const msg = JSON.parse(ev.data);
         if (msg.event === "ready" && msg.snapshot) {
-          clearTranslationDOM();
-          renderTranslations(msg.snapshot);
+          renderTranslations(msg.snapshot, true);
         } else if (msg.event === "cleared") {
-          clearTranslationDOM();
+          acceptHistoryVersion(msg);
         } else if (msg.event === "resync") {
           txConnected = false;
           es.close();
           txSource = null;
           refresh();
           scheduleTxReconnect();
-        } else if (msg.msg_id) {
+        } else if (msg.msg_id && acceptHistoryVersion(msg)) {
           appendTranslation(msg);
         }
       } catch {}
@@ -485,15 +521,17 @@ function render() {
   el("empty").textContent=cap ? "저장된 캡처가 없습니다." : "캡처 서비스 연결을 기다립니다.";
   renderTranslations(data?.translation);
 }
-async function refresh() {
-  if(fetching) return;
-  fetching=true;
-  try {
-    const response=await fetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(5000)});
-    if(!response.ok) throw Error("상태 조회 실패");
-    data=await response.json();
-  } catch { data=null; }
-  finally { fetching=false; render(); }
+function refresh() {
+  if (fetching) return fetching;
+  fetching=(async () => {
+    try {
+      const response=await fetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(5000)});
+      if(!response.ok) throw Error("상태 조회 실패");
+      data=await response.json();
+    } catch { data=null; }
+    finally { fetching=null; render(); }
+  })();
+  return fetching;
 }
 async function act(action,payload) {
   if (!data?.token || busy) return;
@@ -507,7 +545,12 @@ async function act(action,payload) {
       translate:"양방향 번역을 처리했습니다.","translate/rules":"번역 엔진과 언어 규칙을 적용했습니다.","translate/clear":"번역 기록을 비웠습니다."})[action] || "요청을 처리했습니다.");
     return body;
   } catch(error) { message("요청을 완료하지 못했습니다. "+error.message,true); }
-  finally { busy=false; await refresh(); controls(); }
+  finally {
+    await fetching;
+    await refresh();
+    busy=false;
+    render();
+  }
 }
 function limits() { return {layer:el("layer").value, seconds:el("seconds").valueAsNumber, mib:el("mib").valueAsNumber}; }
 el("form").onsubmit=e => {
@@ -525,21 +568,25 @@ el("tx-form").onsubmit=async e => {
   const text=el("tx-text").value.trim();
   if (!text || el("tx-send").disabled) return;
   const uid=(crypto.randomUUID ? crypto.randomUUID() : Date.now()+"-"+Math.random().toString(16).slice(2));
-  const res=await act("translate",{msg_id:uid,sender:el("tx-sender").value,source_lang:"auto",target_lang:el("tx-target").value,text});
-  if (res?.value?.message) { appendTranslation(res.value.message); el("tx-text").value=""; }
+  const res=await act("translate",{msg_id:uid,sender:el("tx-sender").value,source_lang:"auto",target_lang:el("tx-target").value,text,
+    expected_provider:appliedProvider()});
+  if (res?.ok) el("tx-text").value="";
 };
 el("tx-provider").onchange=() => {el("tx-external-consent").checked=false; txControls();};
 el("tx-external-consent").onchange=txControls;
-el("tx-save-rules").onclick=() => {
+el("tx-save-rules").onclick=async () => {
   if (el("tx-save-rules").disabled) return;
+  const prov=el("tx-provider").value, applied=appliedProvider();
+  const payload={auto_lang_rules:el("tx-rules").value.trim()};
+  // Only send a provider change (with its explicit consent) when it differs from the applied one.
+  if (prov!==applied) Object.assign(payload,{provider:prov,external_consent:prov!=="offline" && el("tx-external-consent").checked});
+  await act("translate/rules",payload);
+  // Success or failure: re-read the selection from the server-confirmed config.
   txRulesSynced=false;
-  const prov=el("tx-provider").value;
-  act("translate/rules",{provider:prov,auto_lang_rules:el("tx-rules").value.trim(),
-    external_consent:prov!=="offline" && el("tx-external-consent").checked});
+  renderTranslations(data?.translation);
 };
 el("tx-clear").onclick=async () => {
   await act("translate/clear",{});
-  clearTranslationDOM();
 };
 refresh(); setInterval(refresh,2400);
 </script>
