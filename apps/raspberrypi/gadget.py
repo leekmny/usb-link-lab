@@ -1,5 +1,6 @@
 """Kernel facts used to admit only the configured USB gadget data path."""
 from ipaddress import IPv4Interface, IPv4Address
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -85,7 +86,63 @@ def iproxy_owns_port(port):
         uid = directory_uid(Path("/run/ulab-iproxy").lstat())
         if uid is None:
             return False
+        return loopback_owned_by(port, uid)
+    except OSError:
+        return False
+
+
+def loopback_owned_by(port, uid):
+    try:
         with Path("/proc/net/tcp").open() as table:
             return owned_loopback_listener(table, port, uid)
     except OSError:
         return False
+
+
+def adb_query(service):
+    """Read the existing ADB server's inventory without starting a daemon as root."""
+    request = service.encode("ascii")
+    with socket.create_connection(("127.0.0.1", 5037), timeout=2) as client:
+        client.sendall(f"{len(request):04x}".encode("ascii") + request)
+        with client.makefile("rb") as stream:
+            if stream.read(4) != b"OKAY":
+                raise ValueError("ADB inventory unavailable")
+            header = stream.read(4)
+            if not re.fullmatch(rb"[0-9a-fA-F]{4}", header):
+                raise ValueError("invalid ADB response length")
+            size = int(header, 16)
+            body = stream.read(size)
+            if len(body) != size:
+                raise ValueError("truncated ADB response")
+            return body.decode("utf-8")
+
+
+def adb_usb_target(port, uid):
+    """Identify the wired endpoint selected by the operator's existing forward."""
+    try:
+        if (port == 5037 or not loopback_owned_by(port, uid)
+                or not loopback_owned_by(5037, uid)):
+            return None
+        mappings = [line.split() for line in adb_query("host:list-forward").splitlines()]
+        selected = [row for row in mappings if len(row) >= 2 and row[1] == f"tcp:{port}"]
+        if len(selected) != 1 or len(selected[0]) != 3 or selected[0][2] != "tcp:43123":
+            return None
+        serial = selected[0][0]
+        devices = [line.split() for line in adb_query("host:devices-l").splitlines()]
+        matches = [row for row in devices if row and row[0] == serial]
+        if len(matches) != 1 or matches[0][1:2] != ["device"]:
+            return None
+        if not any(field.startswith("usb:") and field[4:] for field in matches[0][2:]):
+            # Some backends omit the path. Ask ADB for the sole USB transport.
+            if adb_query("host-usb:get-serialno") != serial:
+                return None
+        return hashlib.sha256(serial.encode("utf-8")).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def upstream_available(config):
+    if config.adb_owner_uid is not None:
+        target = adb_usb_target(config.upstream_port, config.adb_owner_uid)
+        return target is not None and target == config.adb_serial_sha256
+    return iproxy_owns_port(config.upstream_port)

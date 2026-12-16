@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select one verified gadget and one explicitly trusted wired iPhone on the Pi."""
+"""Select one verified gadget and a wired iPhone or Android upstream on the Pi."""
 import argparse
 from dataclasses import asdict
 import json
@@ -49,8 +49,12 @@ def atomic_file(path, contents, mode):
 
 def write_config(root, config, udid):
     root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    atomic_file(root / "iphone.udid", udid + "\n", 0o600)
-    atomic_file(root / "relay.json", json.dumps(asdict(config), indent=2) + "\n", 0o644)
+    values = asdict(config)
+    if config.adb_owner_uid is None:
+        atomic_file(root / "iphone.udid", udid + "\n", 0o600)
+        del values["adb_owner_uid"]
+        del values["adb_serial_sha256"]
+    atomic_file(root / "relay.json", json.dumps(values, indent=2) + "\n", 0o644)
 
 
 def configure(args):
@@ -77,28 +81,37 @@ def configure(args):
                                  listen_port=args.listen_port, upstream_port=args.upstream_port))
     gadget.validate_path(config)
 
-    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
-    result = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, env=env,
-                            check=True, timeout=8)
-    device = select_device(result.stdout.splitlines(), args.only_usb_device)
-    usage = subprocess.check_output(["iproxy", "--help"], stderr=subprocess.STDOUT,
-                                    text=True, env=env, timeout=5)
-    iproxy_argv(usage, device, config.upstream_port)
-    for action in (["pair", "validate"] if args.pair else ["validate"]):
-        check = subprocess.run(["idevicepair", "-u", device, action], capture_output=True,
-                               env=env, timeout=30)
-        if check.returncode:
-            raise ValueError("Apple host trust pending. Unlock the lab iPhone, run with --pair, "
-                             "tap Trust, and retry. The ULAB app invitation is separate.")
+    device = None
+    if args.adb_owner_uid is None:
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+        result = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, env=env,
+                                check=True, timeout=8)
+        device = select_device(result.stdout.splitlines(), args.only_usb_device)
+        usage = subprocess.check_output(["iproxy", "--help"], stderr=subprocess.STDOUT,
+                                        text=True, env=env, timeout=5)
+        iproxy_argv(usage, device, config.upstream_port)
+        for action in (["pair", "validate"] if args.pair else ["validate"]):
+            check = subprocess.run(["idevicepair", "-u", device, action], capture_output=True,
+                                   env=env, timeout=30)
+            if check.returncode:
+                raise ValueError("Apple host trust pending. Unlock the lab iPhone, run with --pair, "
+                                 "tap Trust, and retry. The ULAB app invitation is separate.")
+    else:
+        pin = gadget.adb_usb_target(config.upstream_port, args.adb_owner_uid)
+        if pin is None:
+            raise ValueError("Verify the ADB owner, online USB device and forward to tcp:43123")
+        config = Settings.parse(dict(asdict(config), adb_owner_uid=args.adb_owner_uid,
+                                     adb_serial_sha256=pin))
 
     units = ["ulab-relay.service", "ulab-iproxy.service"]
-    active = subprocess.run(["systemctl", "is-active", "--quiet", *units]).returncode == 0
+    active = any(subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0 for unit in units)
     if active and not args.enable:
         raise ValueError("use --enable when replacing an active configuration")
     if active:
         subprocess.run(["systemctl", "stop", *units], check=True)
     write_config(Path("/etc/ulab"), config, device)
-    print(f"Configured {interface} {local}:{config.listen_port}; USB-only iPhone selected.")
+    upstream = "ADB loopback forward" if config.adb_owner_uid is not None else "USB-only iPhone"
+    print(f"Configured {interface} {local}:{config.listen_port} with {upstream}.")
     if args.enable:
         subprocess.run(["systemctl", "enable", "--now", "ulab-relay.service"], check=True)
 
@@ -113,9 +126,13 @@ def main():
     parser.add_argument("--only-usb-device", action="store_true",
                         help="require exactly one attached USB device")
     parser.add_argument("--pair", action="store_true", help="request normal Apple host trust")
+    parser.add_argument("--adb-owner-uid", type=int, help="use an existing Android ADB forward owned by this UID")
     parser.add_argument("--enable", action="store_true", help="start services and enable at boot")
     try:
-        configure(parser.parse_args())
+        args = parser.parse_args()
+        if args.adb_owner_uid is not None and (args.pair or args.only_usb_device):
+            parser.error("ADB mode takes its USB device selection from adb forward")
+        configure(args)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         # A subprocess error can include the full UDID in its command representation.
         print(str(exc) if isinstance(exc, ValueError) else type(exc).__name__, file=sys.stderr)
