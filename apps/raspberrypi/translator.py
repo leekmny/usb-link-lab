@@ -706,7 +706,7 @@ class TranslationResult:
 # Per-request input caps of the keyless web endpoints. Text beyond the cap is not sent and
 # not translated; results are flagged as partial instead of silently dropping the tail.
 GOOGLE_FREE_MAX_INPUT_BYTES = 4000
-MYMEMORY_MAX_INPUT_BYTES = 1800
+MYMEMORY_MAX_INPUT_BYTES = 500  # https://mymemory.translated.net/doc/spec.php (q, UTF-8)
 
 
 class TranslatorService:
@@ -717,7 +717,9 @@ class TranslatorService:
         self._lock = threading.Lock()
         self.custom_hook: Callable[[str, str, str], str] | None = None
 
-    def update_rules(self, payload: dict[str, Any], *, require_consent_for_external: bool = False) -> dict[str, Any]:
+    def update_rules(
+        self, payload: dict[str, Any], *, require_consent_for_external: bool = False, replace_rules: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             warnings: list[str] = []
             if "provider" in payload and payload["provider"] is not None:
@@ -732,7 +734,8 @@ class TranslatorService:
             if isinstance(rules, str):
                 self.config.auto_lang_rules = parse_auto_rules(rules, warnings)
             elif isinstance(rules, dict):
-                merged = dict(self.config.auto_lang_rules)
+                # Dashboard edits can be patches, but a full relay snapshot also conveys deletions.
+                merged = {} if replace_rules else dict(self.config.auto_lang_rules)
                 for k, v in rules.items():
                     sk = "default" if str(k).strip() == "*" else str(k).strip().lower()
                     sv = str(v).strip().lower()
@@ -759,11 +762,12 @@ class TranslatorService:
         self.update_rules(
             {
                 "provider": cfg.get("provider"),
-                "auto_lang_rules": cfg.get("auto_lang_rules") or cfg.get("auto_lang_rules_str"),
+                "auto_lang_rules": cfg.get("auto_lang_rules", cfg.get("auto_lang_rules_str")),
                 "laptop_default_target_lang": cfg.get("laptop_default_target_lang"),
                 "phone_default_target_lang": cfg.get("phone_default_target_lang"),
             },
             require_consent_for_external=False,
+            replace_rules=True,
         )
 
     def resolve_languages(
@@ -1630,13 +1634,15 @@ class TranslationHub:
         # Keep only a plaintext-free tombstone so the deleted item is never re-collected.
         self.guard.commit(msg_id, None)
 
-    def _note_relay_cleared_revision_locked(self, relay_rev: Any, relay_instance: Any) -> None:
-        """Remember the relay's clear revision so older relay snapshots are rejected as stale."""
+    def _advance_relay_revision_locked(self, relay_rev: Any, relay_instance: Any) -> bool:
+        """Only the first observer of a revision (file watcher or control reply) may clear."""
         if isinstance(relay_instance, str) and relay_instance != self._relay_instance_id:
             self._relay_instance_id = relay_instance
             self._last_ingested_clear_rev = -1
         if isinstance(relay_rev, int) and relay_rev > self._last_ingested_clear_rev:
             self._last_ingested_clear_rev = relay_rev
+            return True
+        return False
 
     def ingest_relay_file(self, path: Path) -> int:
         generation = self.clear_generation()
@@ -1665,12 +1671,12 @@ class TranslationHub:
                 if generation != self._cleared_revision:
                     return 0
                 same_instance = not isinstance(relay_instance, str) or relay_instance == self._relay_instance_id
-                if same_instance and isinstance(clear_rev, int):
-                    if clear_rev < self._last_ingested_clear_rev:
-                        return 0
-                    if 0 <= self._last_ingested_clear_rev < clear_rev:
-                        self._clear_history_locked()
-                self._note_relay_cleared_revision_locked(clear_rev, relay_instance)
+                if same_instance and isinstance(clear_rev, int) and clear_rev < self._last_ingested_clear_rev:
+                    return 0
+                # Revision zero is the initial export. A first positive revision can
+                # already contain messages received after the clear.
+                if self._advance_relay_revision_locked(clear_rev, relay_instance) and clear_rev > 0:
+                    self._clear_history_locked()
                 added = 0
                 for rec in items:
                     if not isinstance(rec, dict):
@@ -1846,7 +1852,8 @@ class TranslationHub:
     def clear_history(self, relay_rev: Any = None, relay_instance: Any = None) -> int:
         with self._export_lock:
             with self._lock:
-                self._note_relay_cleared_revision_locked(relay_rev, relay_instance)
+                if isinstance(relay_rev, int) and not self._advance_relay_revision_locked(relay_rev, relay_instance):
+                    return self._cleared_revision
                 rev = self._clear_history_locked()
             self._write_export_locked(required=True)
             return rev

@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -518,7 +519,7 @@ class ReviewRoundTwoTests(unittest.TestCase):
 
     def test_input_cap_marks_partial_translation(self):
         text = "a" * 5400
-        for provider, cap in (("google_free", 4000), ("mymemory", 1800)):
+        for provider, cap in (("google_free", 4000), ("mymemory", 500)):
             svc = self._service(provider)
             sent: list[str] = []
 
@@ -542,6 +543,79 @@ class ReviewRoundTwoTests(unittest.TestCase):
         with mock.patch.object(svc, "_http_json", return_value=[[["안녕", "hi", None, None]]]):
             res = svc.translate_sync("hi", sender="laptop")
         self.assertFalse(res.partial)
+
+    def test_mymemory_sends_a_complete_utf8_prefix_with_fallback_disabled(self):
+        svc = self._service("mymemory", allow_fb=False)
+        for text, prefix, partial_bytes in (
+            ("a" * 499, "a" * 499, None),
+            ("a" * 497 + "한", "a" * 497 + "한", None),
+            ("a" * 501, "a" * 500, 500),
+            ("a" * 499 + "한", "a" * 499, 499),
+            ("한" * 200, "한" * 166, 498),
+        ):
+            with self.subTest(size=len(text.encode("utf-8")), partial_bytes=partial_bytes):
+                sent = []
+
+                def limited_http(url, **kwargs):
+                    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, errors="strict")["q"][0]
+                    sent.append(q)
+                    if len(q.encode("utf-8")) > 500:
+                        return {"responseStatus": 403}
+                    return {"responseStatus": 200, "responseData": {"translatedText": "번역"}}
+
+                with mock.patch.object(svc, "_http_json", side_effect=limited_http):
+                    result = svc.translate_sync(text, source_lang="en", target_lang="ko")
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(sent, [prefix])
+                self.assertEqual(result.partial, partial_bytes is not None)
+                self.assertEqual(result.translated_input_bytes, partial_bytes)
+
+    def test_relay_config_replaces_removed_rules_but_rule_patches_still_merge(self):
+        relay_svc = self._service("offline")
+        dash = self._service("offline")
+        dash.apply_config_snapshot(relay_svc.update_rules({"auto_lang_rules": "es:ja"}))
+        self.assertEqual(dash.resolve_languages("Hola", "phone", "es")[1], "ja")
+        dash.apply_config_snapshot(relay_svc.update_rules({"auto_lang_rules": "en:ja"}))
+        self.assertEqual(relay_svc.resolve_languages("Hola", "phone", "es")[1], "ko")
+        self.assertEqual(dash.resolve_languages("Hola", "phone", "es")[1], "ko")
+        self.assertEqual(dash.config.auto_lang_rules, relay_svc.config.auto_lang_rules)
+        dash.update_rules({"auto_lang_rules": {"es": "fr"}})
+        self.assertEqual(dash.resolve_languages("Hello", "phone", "en")[1], "ja")
+        dash.apply_config_snapshot({"auto_lang_rules": {}})
+        self.assertEqual(dash.config.auto_lang_rules, {})
+
+    def test_delayed_clear_reply_preserves_already_ingested_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            hub = translator.TranslationHub(service=self._service("offline"), export_path=tx_path)
+            dash = translator.TranslationHub(service=self._service("offline"))
+            hub.submit_sync({"msg_id": "old-1", "sender": "phone", "text": "before"})
+            self.assertEqual(dash.ingest_relay_file(tx_path), 1)
+            for n in (1, 2):
+                rev = hub.clear_history()
+                hub.submit_sync({"msg_id": f"new-{n}", "sender": "phone", "text": "after"})
+                self.assertEqual(dash.ingest_relay_file(tx_path), 1)
+                generation = dash.clear_generation()
+                self.assertEqual(dash.clear_history(rev, hub.instance_id), generation)
+                self.assertEqual(dash.ingest_relay_file(tx_path), 0)
+                self.assertEqual(dash.snapshot()["items"], hub.snapshot()["items"])
+            # An even older acknowledgement must also be inert.
+            self.assertEqual(dash.clear_history(1, hub.instance_id), generation)
+            self.assertEqual([item["msg_id"] for item in dash.snapshot()["items"]], ["new-2"])
+
+    def test_first_snapshot_after_clear_removes_prior_history_once_per_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tx_path = Path(tmp) / "private" / "translations.json"
+            dash = translator.TranslationHub(service=self._service("offline"))
+            dash.submit_sync({"msg_id": "local-1", "sender": "laptop", "text": "before"})
+            for n in (1, 2):
+                hub = translator.TranslationHub(service=self._service("offline"), export_path=tx_path)
+                rev = hub.clear_history()
+                hub.submit_sync({"msg_id": f"new-{n}", "sender": "phone", "text": "after"})
+                self.assertEqual(dash.ingest_relay_file(tx_path), 1)
+                self.assertEqual(dash.snapshot()["items"], hub.snapshot()["items"])
+                self.assertEqual(dash.clear_history(rev, hub.instance_id), n)
+                self.assertEqual(dash.snapshot()["items"], hub.snapshot()["items"])
 
     def test_clear_during_inflight_translation_does_not_restore_text(self):
         with tempfile.TemporaryDirectory() as tmp:
