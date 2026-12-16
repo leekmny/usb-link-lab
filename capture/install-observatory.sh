@@ -11,12 +11,13 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y --no-install-recommends tshark wireshark fonts-noto-cjk acl
 getent passwd ulab-capture >/dev/null || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ulab-capture
-install -d -m 0755 /opt/ulab/{capture,dissectors} /etc/systemd/system/ulab-capture.service.d
+install -d -m 0755 /opt/ulab/{capture,dissectors} /etc/systemd/system/ulab-capture.service.d /etc/systemd/system/ulab-relay.service.d
 install -m 0644 "$repo/capture/ulab_capture.py" /opt/ulab/capture/
-install -m 0644 "$repo/apps/raspberrypi/"dashboard.{py,html} /opt/ulab/
+install -m 0644 "$repo/apps/raspberrypi/"{dashboard.py,dashboard.html,translator.py} /opt/ulab/
 install -m 0644 "$repo/dissectors/ulab.lua" /opt/ulab/dissectors/
 install -m 0644 "$repo/capture/ulab-capture.service" /etc/systemd/system/
 printf '[Service]\nGroup=%s\n' "$group" > /etc/systemd/system/ulab-capture.service.d/operator.conf
+printf '[Service]\nSupplementaryGroups=%s\nEnvironment=ULAB_OPERATOR_GROUP=%s\n' "$group" "$group" > /etc/systemd/system/ulab-relay.service.d/operator.conf
 if [[ -r "$repo/REVISION" ]]; then
     install -m 0644 "$repo/REVISION" /opt/ulab/capture/REVISION
 elif git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
@@ -39,4 +40,28 @@ fi
 systemctl daemon-reload
 systemctl enable --now ulab-capture.service
 systemctl restart ulab-capture.service
-echo "As the desktop user run: systemctl --user daemon-reload && systemctl --user enable --now ulab-dashboard"
+if systemctl is-active --quiet ulab-relay.service; then
+    systemctl restart ulab-relay.service
+fi
+# `enable --now` does not restart an already running unit, so an updated install would keep
+# serving the old dashboard code and file paths. Restart the operator's running dashboard.
+dashboard_restarted=0
+if systemctl --user --machine="$operator@" is-active --quiet ulab-dashboard.service 2>/dev/null; then
+    systemctl --user --machine="$operator@" daemon-reload
+    systemctl --user --machine="$operator@" restart ulab-dashboard.service
+    dashboard_restarted=1
+fi
+cat <<EOF
+As the desktop user ($operator) run:
+  systemctl --user daemon-reload
+  systemctl --user enable ulab-dashboard
+  systemctl --user restart ulab-dashboard      # always restart: 'enable --now' keeps an old running process
+Then verify the updated dashboard and relay paths:
+  systemctl --user is-active ulab-dashboard
+  ls -l /run/ulab-relay/private/               # translations.json 0640, control.sock 0660, group $group
+  curl -s http://127.0.0.1:8765/api/status | python3 -c 'import json,sys; t=json.load(sys.stdin)["translation"]; print("relay_synced", t["relay_synced"], "provider", t["config"]["provider"])'
+Expected: relay_synced True (requires ulab-relay to be running).
+EOF
+if [[ $dashboard_restarted == 1 ]]; then
+    echo "The running ulab-dashboard for $operator was restarted with the new code."
+fi

@@ -18,7 +18,7 @@ apt-get install -y --no-install-recommends python3 iproute2 usbutils usbmuxd \
     libimobiledevice-utils libusbmuxd-tools tshark wireshark-common tcpdump
 
 install -d -m 0755 /opt/ulab /etc/ulab
-for file in relay.py gadget.py configure.py usb_proxy.py; do
+for file in relay.py gadget.py configure.py usb_proxy.py translator.py; do
     install -o root -g root -m 0644 "$here/$file" "/opt/ulab/$file.new"
     mv -f -- "/opt/ulab/$file.new" "/opt/ulab/$file"
 done
