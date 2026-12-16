@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from ipaddress import IPv4Address
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -39,6 +40,7 @@ class Settings:
     listen_port: int
     upstream_port: int
     adb_owner_uid: int | None = None
+    adb_serial_sha256: str | None = None
 
     @classmethod
     def parse(cls, values):
@@ -60,6 +62,12 @@ class Settings:
         uid = config.adb_owner_uid
         if uid is not None and (type(uid) is not int or not 0 < uid < 4294967295):
             raise ValueError("ADB forward requires an unprivileged local socket owner")
+        pin = config.adb_serial_sha256
+        if uid is not None:
+            if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+                raise ValueError("Run configure.py again to select a USB ADB device")
+        elif pin is not None:
+            raise ValueError("Unexpected Android device in iPhone configuration")
         return config
 
     @classmethod
@@ -134,6 +142,11 @@ class Relay:
                 result = "upstream_unavailable"
                 return
             writers.append(phone_writer)
+            # ADB can rebind a forward between the first check and connect().
+            if (self.config.adb_owner_uid is not None and self.check_upstream
+                    and not await asyncio.to_thread(self.check_upstream)):
+                result = "upstream_unavailable"
+                return
             for writer in writers:
                 writer.transport.set_write_buffer_limits(high=BUFFER, low=BUFFER // 4)
             tasks = [

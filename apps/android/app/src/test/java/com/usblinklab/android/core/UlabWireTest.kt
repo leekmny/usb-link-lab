@@ -98,11 +98,19 @@ class UlabWireTest {
         }
     }
 
+    @Test fun publicVectorIsForCodecTestsOnly() {
+        val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(psk)
+        for (value in listOf(qr, UlabWire.hex(psk), UlabWire.hex(psk).uppercase())) {
+            assertThrows(IllegalArgumentException::class.java) { UlabWire.parsePsk(value) }
+        }
+    }
+
     @Test fun pairingUsesCanonicalUnpaddedQrAndHex() {
+        val psk = UlabWire.randomBytes(32)
         val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(psk)
         assertArrayEquals(psk, UlabWire.parsePsk(qr))
         assertArrayEquals(psk, UlabWire.parsePsk(UlabWire.hex(psk).uppercase()))
-        for (bad in listOf(qr + "=", qr.dropLast(1) + "9", "123456", "z".repeat(64))) {
+        for (bad in listOf(" " + qr, qr + "\n", qr + "=", qr.dropLast(1) + "9", "123456", "z".repeat(64))) {
             assertThrows(IllegalArgumentException::class.java) { UlabWire.parsePsk(bad) }
         }
     }

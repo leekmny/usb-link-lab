@@ -146,6 +146,20 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.app.publish()
         self.assertEqual(json.loads(self.status.read_bytes())["last_result"], "upstream_unavailable")
 
+    async def test_android_forward_changed_during_connect_drops_both_sides(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+        self.app.config = replace(self.app.config, adb_owner_uid=1000, adb_serial_sha256="a" * 64)
+        self.app.check_upstream = Mock(side_effect=[True, False])
+        _, windows = await self.connect()
+        windows.write(b"test enrollment record")
+        phone, _ = await self.proxy_side()
+        self.assertEqual(await asyncio.wait_for(phone.read(1), 3), b"")
+        await self.app.wait_idle()
+        self.assertEqual(self.app.check_upstream.call_count, 2)
+        self.assertEqual(self.app.last_result, "upstream_unavailable")
+        self.assertFalse(any(self.app.counts.values()))
+
     async def test_unexpected_loopback_listener_never_receives_application_bytes(self):
         self.app.check_upstream = lambda: False
         r, w = await self.connect()

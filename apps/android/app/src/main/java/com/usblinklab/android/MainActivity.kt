@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.View
 import android.view.WindowManager
@@ -22,6 +23,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.journeyapps.barcodescanner.ScanContract
@@ -48,13 +50,22 @@ class MainActivity : ComponentActivity() {
     private lateinit var sendText: Button
     private lateinit var sendFile: Button
     private var running = false
+    private var staging = false
+    private var qrStartedAt: Long? = null
+    private val expireQr = Runnable {
+        secret.text.clear()
+        restorePairing()
+        message("Invitation expired. Request a new invitation.")
+    }
     private var pickerMode: Mode? = null
     private var exportItemId: String? = null
 
     private val scan = registerForActivityResult(ScanContract()) { result ->
         result.contents?.let {
             try {
-                secret.setText(UlabWire.hex(UlabWire.parsePsk(it)))
+                require(it.startsWith(UlabWire.QR)) { "Scan a USBLinkLab invitation" }
+                UlabWire.parsePsk(it).fill(0)
+                secret.setText(it)
             } catch (e: IllegalArgumentException) {
                 message(e.message ?: "Invalid pairing QR")
             }
@@ -105,13 +116,21 @@ class MainActivity : ComponentActivity() {
             insets
         }
         secret = findViewById(R.id.psk)
+        sendText = findViewById(R.id.send_text)
+        sendFile = findViewById(R.id.send_file)
+        secret.doAfterTextChanged { value ->
+            secret.removeCallbacks(expireQr)
+            qrStartedAt = if (value?.startsWith(UlabWire.QR) == true) {
+                secret.postDelayed(expireQr, UlabServer.INVITATION_MS)
+                SystemClock.elapsedRealtimeNanos()
+            } else null
+            updateSendButtons()
+        }
         mode = findViewById(R.id.mode)
         status = findViewById(R.id.status)
         toggle = findViewById(R.id.toggle)
         resume = findViewById(R.id.resume_queue)
         history = findViewById(R.id.history)
-        sendText = findViewById(R.id.send_text)
-        sendFile = findViewById(R.id.send_file)
         pairing = PairingKey(this)
         restorePairing()
 
@@ -125,6 +144,7 @@ class MainActivity : ComponentActivity() {
         transfers.observe(
             onState = { ui {
                 val state = transfers.state
+                if (running && !state.running) restorePairing()
                 running = state.running
                 status.text = state.status + "\n" + state.pending + " outstanding / 32" +
                     if (state.paused && state.pending > 0) " · Queue paused" else ""
@@ -133,6 +153,8 @@ class MainActivity : ComponentActivity() {
                 secret.isEnabled = !running
                 scanButton.isEnabled = !running
                 generate.isEnabled = !running
+                copy.isEnabled = !running
+                updateSendButtons()
             } },
             onSent = { sent -> ui {
                 val result = if (sent.confirmed) "Sent · Complete" else "Sent · Delivery unconfirmed"
@@ -148,19 +170,21 @@ class MainActivity : ComponentActivity() {
             key.fill(0)
         }
         copy.setOnClickListener {
-            runCatching { UlabWire.parsePsk(secret.text.toString()) }
-                .onSuccess { key ->
-                    val clip = ClipData.newPlainText("USBLinkLab pairing secret", UlabWire.hex(key))
-                    key.fill(0)
-                    if (Build.VERSION.SDK_INT >= 24) {
-                        clip.description.extras = PersistableBundle().apply {
-                            putBoolean(if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
-                                else "android.content.extra.IS_SENSITIVE", true)
-                        }
+            runCatching {
+                require(qrStartedAt == null) { "QR invitations cannot be copied" }
+                UlabWire.parsePsk(secret.text.toString())
+            }.onSuccess { key ->
+                val clip = ClipData.newPlainText("USBLinkLab pairing secret", UlabWire.hex(key))
+                key.fill(0)
+                if (Build.VERSION.SDK_INT >= 24) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
+                            else "android.content.extra.IS_SENSITIVE", true)
                     }
-                    getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-                    message("Pairing secret copied")
-                }.onFailure { message(it.message ?: "Invalid pairing secret") }
+                }
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                message("Pairing secret copied")
+            }.onFailure { message(it.message ?: "Invalid pairing secret") }
         }
         scanButton.setOnClickListener {
             scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -173,12 +197,20 @@ class MainActivity : ComponentActivity() {
                 ).setNegativeButton("Keep running", null)
                     .setPositiveButton("Stop server") { _, _ ->
                         server.stop()
-                        restorePairing()
                     }.show()
             } else {
                 val value = secret.text.toString()
                 try {
-                    server.start(value, pairing::save)
+                    val saved = runCatching { pairing.restore() }.getOrNull()
+                    val known = try {
+                        saved != null && value.equals(UlabWire.hex(saved), ignoreCase = true)
+                    } finally {
+                        saved?.fill(0)
+                    }
+                    if (known) server.start(value) else {
+                        server.start(value, pairing::save, qrStartedAt ?: SystemClock.elapsedRealtimeNanos())
+                        secret.text.clear()
+                    }
                 } catch (e: Exception) {
                     message(e.message ?: "Cannot start server")
                 }
@@ -211,6 +243,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        secret.removeCallbacks(expireQr)
         transfers.detach()
         super.onDestroy()
     }
@@ -252,10 +285,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateSendButtons() {
+        val enabled = !staging && qrStartedAt == null && !transfers.state.enrolling
+        sendText.isEnabled = enabled
+        sendFile.isEnabled = enabled
+    }
+
     private fun stage(action: () -> Unit) {
-        sendText.isEnabled = false
-        sendFile.isEnabled = false
-        work(finished = { sendText.isEnabled = true; sendFile.isEnabled = true }, action = action)
+        staging = true
+        updateSendButtons()
+        work(finished = { staging = false; updateSendButtons() }, action = action)
     }
 
     private fun message(text: String) { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
@@ -329,6 +368,7 @@ internal class TransferModel(application: Application) : AndroidViewModel(applic
     val workers = Executors.newSingleThreadExecutor()
     val server = UlabServer(
         File(application.filesDir, "transfers"),
+        nanoTime = SystemClock::elapsedRealtimeNanos,
         onState = { state = it; observer?.state?.invoke() },
         onSent = { observer?.sent?.invoke(it) },
         onReceived = { observer?.received?.invoke(it) },

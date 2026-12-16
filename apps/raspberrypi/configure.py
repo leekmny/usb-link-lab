@@ -53,6 +53,7 @@ def write_config(root, config, udid):
     if config.adb_owner_uid is None:
         atomic_file(root / "iphone.udid", udid + "\n", 0o600)
         del values["adb_owner_uid"]
+        del values["adb_serial_sha256"]
     atomic_file(root / "relay.json", json.dumps(values, indent=2) + "\n", 0o644)
 
 
@@ -77,12 +78,11 @@ def configure(args):
         local = available[0] if len(available) == 1 else input("Choose the gadget IPv4: ").strip()
     windows = args.windows_address or input("Windows gadget adapter IPv4 address: ").strip()
     config = Settings.parse(dict(interface=interface, listen_address=local, windows_address=windows,
-                                 listen_port=args.listen_port, upstream_port=args.upstream_port,
-                                 adb_owner_uid=args.adb_owner_uid))
+                                 listen_port=args.listen_port, upstream_port=args.upstream_port))
     gadget.validate_path(config)
 
     device = None
-    if config.adb_owner_uid is None:
+    if args.adb_owner_uid is None:
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
         result = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, env=env,
                                 check=True, timeout=8)
@@ -96,8 +96,12 @@ def configure(args):
             if check.returncode:
                 raise ValueError("Apple host trust pending. Unlock the lab iPhone, run with --pair, "
                                  "tap Trust, and retry. The ULAB app invitation is separate.")
-    elif not gadget.upstream_available(config):
-        raise ValueError("Run the ADB USB forward as the configured user before enabling the relay")
+    else:
+        pin = gadget.adb_usb_target(config.upstream_port, args.adb_owner_uid)
+        if pin is None:
+            raise ValueError("Verify the ADB owner, online USB device and forward to tcp:43123")
+        config = Settings.parse(dict(asdict(config), adb_owner_uid=args.adb_owner_uid,
+                                     adb_serial_sha256=pin))
 
     units = ["ulab-relay.service", "ulab-iproxy.service"]
     active = any(subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0 for unit in units)

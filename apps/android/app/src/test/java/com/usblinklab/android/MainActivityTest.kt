@@ -30,6 +30,42 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class MainActivityTest {
+    @Test fun anUnconfirmedQrDoesNotOpenTheFilePickerOrStageText() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val server = ViewModelProvider(activity)[TransferModel::class.java].server
+            val input = activity.findViewById<android.widget.EditText>(R.id.psk)
+            val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(UlabWire.randomBytes(32))
+            val text = activity.findViewById<Button>(R.id.send_text)
+            val file = activity.findViewById<Button>(R.id.send_file)
+            input.setText(qr)
+            assertTrue(!text.isEnabled && !file.isEnabled)
+            activity.findViewById<Button>(R.id.toggle).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(server.localPort != null && input.text.isEmpty())
+            assertTrue(!text.isEnabled && !file.isEnabled)
+            server.stop()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(text.isEnabled && file.isEnabled)
+        }
+    }
+
+    @Test fun expiredQrCannotBeRearmedByPressingStart() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val server = ViewModelProvider(activity)[TransferModel::class.java].server
+            val input = activity.findViewById<android.widget.EditText>(R.id.psk)
+            val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(UlabWire.randomBytes(32))
+            input.setText(qr)
+            shadowOf(Looper.getMainLooper()).idleFor(120, TimeUnit.SECONDS)
+            activity.findViewById<Button>(R.id.toggle).performClick()
+            assertEquals(null, server.localPort)
+            assertTrue(input.text.isEmpty())
+        }
+    }
+
     @Test fun selectedFileIsQueuedWithItsOriginalModeAfterRecreation() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
             val activity = controller.get()

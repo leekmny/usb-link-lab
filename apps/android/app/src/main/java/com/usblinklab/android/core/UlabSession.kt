@@ -2,6 +2,7 @@ package com.usblinklab.android.core
 
 import java.io.EOFException
 import java.io.FileInputStream
+import java.io.PushbackInputStream
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
@@ -62,12 +63,24 @@ internal class UlabSession(
     private enum class Effect { NONE, OPEN, END, ITEM_READY, COMPLETE, REQUEST, READY }
     private data class Control(val frame: Frame, val effect: Effect = Effect.NONE, val owner: Outgoing? = null)
 
-    fun run(psk: ByteArray) {
+    var invitationConsumed = false
+        private set
+
+    fun run(psk: ByteArray, invitationDeadline: Long? = null) {
         var writer: Thread? = null
         var watchdog: Thread? = null
         try {
             socket.tcpNoDelay = true
-            val input = socket.getInputStream()
+            val input = if (invitationDeadline == null) socket.getInputStream() else {
+                // Only a complete ULAB0001 consumes the invitation. Replay it into the regular handshake.
+                val stream = PushbackInputStream(socket.getInputStream(), 8)
+                val end = minOf(deadline(5000), invitationDeadline)
+                val prefix = UlabWire.readInvitationPrefix(stream) { setReadDeadline(end) }
+                checkWire(nanoTime() < end, "Invitation prefix timed out")
+                invitationConsumed = true
+                stream.unread(prefix)
+                stream
+            }
             val output = socket.getOutputStream()
             val handshakeDeadline = deadline(UlabWire.DEADLINE_MS.toLong())
             val (outKey, inKey) = UlabWire.handshake(input, output, psk, client,

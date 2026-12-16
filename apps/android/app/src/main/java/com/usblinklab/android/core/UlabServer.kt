@@ -6,16 +6,22 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-class UlabServer(
+class UlabServer @JvmOverloads constructor(
     storage: File,
     private val onState: (State) -> Unit,
     private val onSent: (SentItem) -> Unit,
     private val onReceived: (ReceivedItem) -> Unit,
     private val port: Int = 43123,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : AutoCloseable {
-    data class State(val running: Boolean, val connected: Boolean, val paused: Boolean, val pending: Int, val status: String)
+    data class State(
+        val running: Boolean, val connected: Boolean, val paused: Boolean, val pending: Int, val status: String,
+        val enrolling: Boolean = false,
+    )
     data class SentItem(val mode: Mode, val meta: ItemMeta, val confirmed: Boolean, val text: String?)
 
     private val store = UlabStore(storage)
@@ -28,7 +34,15 @@ class UlabServer(
     private var status = "Server stopped"
     private val gate = Any()
 
-    private class Listener(val socket: ServerSocket, var saveOnAuthentication: ((ByteArray) -> Unit)?) {
+    companion object {
+        const val INVITATION_MS = 120_000L
+    }
+
+    private class Listener(
+        val socket: ServerSocket,
+        var saveOnAuthentication: ((ByteArray) -> Unit)?,
+        var invitationDeadline: Long?,
+    ) {
         var session: UlabSession? = null
         var connected = false
     }
@@ -37,7 +51,15 @@ class UlabServer(
     fun recentItems() = store.recent()
     fun exportFile(id: String) = store.exportFile(id)
 
-    fun start(pairing: String, onAuthenticated: ((ByteArray) -> Unit)? = null) {
+    fun start(pairing: String, onAuthenticated: ((ByteArray) -> Unit)? = null) =
+        start(pairing, onAuthenticated, nanoTime())
+
+    internal fun start(pairing: String, onAuthenticated: ((ByteArray) -> Unit)?, invitationStartedAt: Long) {
+        val deadline = if (onAuthenticated != null || pairing.startsWith(UlabWire.QR)) {
+            (invitationStartedAt + TimeUnit.MILLISECONDS.toNanos(INVITATION_MS)).also {
+                check(nanoTime() < it) { "Invitation expired. Request a new invitation." }
+            }
+        } else null
         val psk = UlabWire.parsePsk(pairing)
         synchronized(gate) {
             check(!disposed) { "Server is closed" }
@@ -59,11 +81,12 @@ class UlabServer(
                 psk.fill(0)
                 throw e
             }
-            val current = Listener(socket, onAuthenticated)
+            val current = Listener(socket, onAuthenticated, deadline)
             listener = current
-            pairedKeyHash = keyHash
+            if (deadline == null) pairedKeyHash = keyHash
             paused = false
-            status = "Listening on 127.0.0.1:" + socket.localPort
+            status = if (deadline == null) "Listening on 127.0.0.1:" + socket.localPort
+                else "Waiting for Windows to authenticate the invitation"
             publish()
             thread(name = "ULAB listener") { accept(current, psk) }
         }
@@ -101,6 +124,7 @@ class UlabServer(
     private fun enqueue(mode: Mode, kind: String, name: String, media: String, size: Long?, open: () -> InputStream) {
         synchronized(gate) {
             check(!disposed) { "Server is closed" }
+            check(listener?.invitationDeadline == null) { "Wait for pairing to finish before queuing a transfer" }
             check(outstanding < 32) { "Queue is full (32 transfers)" }
             outstanding++
         }
@@ -127,13 +151,21 @@ class UlabServer(
     private fun accept(current: Listener, psk: ByteArray) {
         try {
             while (!current.socket.isClosed) {
+                val deadline = current.invitationDeadline
+                current.socket.soTimeout = if (deadline == null) 0 else {
+                    val remaining = deadline - nanoTime()
+                    if (remaining <= 0) throw SocketTimeoutException()
+                    TimeUnit.NANOSECONDS.toMillis(remaining).toInt() + 1
+                }
                 current.socket.accept().use { socket -> serve(current, socket, psk) }
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
             synchronized(gate) {
                 if (listener === current) {
+                    current.socket.close()
                     listener = null
-                    status = "Listener stopped"
+                    status = if (error is SocketTimeoutException) "Invitation expired. Request a new invitation."
+                        else "Listener stopped"
                     publish()
                 }
             }
@@ -144,7 +176,7 @@ class UlabServer(
     }
 
     private fun serve(current: Listener, socket: Socket, psk: ByteArray) {
-        val session = UlabSession(socket, store,
+        val session = UlabSession(socket, store, nanoTime = nanoTime,
             takeJob = { admit ->
                 synchronized(gate) {
                     queue.firstOrNull()
@@ -169,6 +201,8 @@ class UlabServer(
                     check(listener === current) { "Listener stopped before authentication" }
                     current.saveOnAuthentication?.invoke(psk)
                     current.saveOnAuthentication = null
+                    current.invitationDeadline = null
+                    pairedKeyHash = UlabWire.sha256(psk)
                     current.connected = true
                     status = "Peer authenticated"
                     publish()
@@ -191,19 +225,26 @@ class UlabServer(
             if (listener !== current) return
             current.session = session
         }
-        session.run(psk)
+        session.run(psk, current.invitationDeadline)
         synchronized(gate) {
             current.session = null
             current.connected = false
             if (listener === current) {
-                if (status == "Peer authenticated") status = "Waiting for peer"
+                if (current.invitationDeadline != null && session.invitationConsumed) {
+                    current.socket.close()
+                    listener = null
+                    status = "Handshake failed. Request a new invitation."
+                } else if (current.invitationDeadline != null) {
+                    status = "Waiting for Windows to authenticate the invitation"
+                } else if (status == "Peer authenticated") status = "Waiting for peer"
                 publish()
             }
         }
     }
 
     private fun publish() {
-        if (!disposed) onState(State(listener != null, listener?.connected == true, paused, outstanding, status))
+        if (!disposed) onState(State(listener != null, listener?.connected == true, paused, outstanding, status,
+            enrolling = listener?.invitationDeadline != null))
     }
 
     override fun close() = synchronized(gate) {

@@ -15,7 +15,7 @@ import kotlin.concurrent.thread
 
 class UlabSessionTest {
     @get:Rule val temp = TemporaryFolder()
-    private val psk = UlabWire.unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    private val psk = UlabWire.randomBytes(32)
 
     @Test fun sendsAndReceivesSimultaneouslyAcrossAllModes() {
         val states = LinkedBlockingQueue<UlabServer.State>()
@@ -142,6 +142,118 @@ class UlabSessionTest {
         }
     }
 
+    @Test fun cancellingAnInvitationCannotSendItsQueueToThePreviousPeer() {
+        val root = temp.newFolder()
+        val states = LinkedBlockingQueue<UlabServer.State>()
+        UlabServer(root, { states.add(it) }, {}, {}, 0).use { server ->
+            server.start(UlabWire.hex(psk))
+            server.stop()
+            val candidate = UlabWire.randomBytes(32)
+            server.start(UlabWire.hex(candidate), { fail("Cancelled key was saved") })
+            assertThrows(IllegalStateException::class.java) { server.enqueueText(Mode.PLAINTEXT, "candidate only") }
+            assertThrows(IllegalStateException::class.java) {
+                server.enqueueFile(Mode.HMACSHA256, "x.bin", "application/octet-stream", 1) {
+                    fail("File should not be opened")
+                    ByteArrayInputStream(byteArrayOf(1))
+                }
+            }
+            server.stop()
+            assertEquals(0, states.last().pending)
+            assertTrue(root.resolve("outgoing").listFiles().orEmpty().isEmpty())
+            server.start(UlabWire.hex(psk))
+            server.enqueueText(Mode.AES256GCM, "original peer")
+            Socket("127.0.0.1", checkNotNull(server.localPort)).use { socket ->
+                socket.soTimeout = 5000
+                val (_, read) = UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true)
+                val frame = UlabWire.read(socket.getInputStream(), read, 0)
+                assertEquals(FrameType.OPEN, frame.type)
+                assertEquals(Mode.AES256GCM, frame.mode)
+            }
+        }
+    }
+
+    @Test fun onlyTheExpectedPrefixConsumesAnInvitationEvenIfTheHandshakeFails() {
+        val states = LinkedBlockingQueue<UlabServer.State>()
+        val persisted = LinkedBlockingQueue<ByteArray>()
+        val candidate = UlabWire.randomBytes(32)
+        val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(candidate)
+        UlabServer(temp.newFolder(), { states.add(it) }, {}, {}, 0).use { server ->
+            server.start(qr, { persisted.add(it.copyOf()) })
+            val port = checkNotNull(server.localPort)
+            for (prefix in listOf("ULAB", "ULABP001", "ULAB0001")) {
+                Socket("127.0.0.1", port).use { socket ->
+                    socket.soTimeout = 5000
+                    socket.getOutputStream().write(prefix.toByteArray())
+                    socket.shutdownOutput()
+                    assertEquals(-1, socket.getInputStream().read())
+                }
+                if (prefix != "ULAB0001") assertEquals(port, server.localPort)
+            }
+            while (states.await().running) { /* wait until the used invitation is disarmed */ }
+            assertNull(server.localPort)
+            assertTrue(persisted.isEmpty())
+            server.start(UlabWire.hex(psk))
+            Socket("127.0.0.1", checkNotNull(server.localPort)).use { socket ->
+                socket.soTimeout = 5000
+                UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true)
+            }
+        }
+    }
+
+    @Test fun invitationDeadlineDoesNotLimitSavedKeysOrAnAlreadyStartedHandshake() {
+        val clock = AtomicLong(1)
+        val states = LinkedBlockingQueue<UlabServer.State>()
+        val persisted = LinkedBlockingQueue<ByteArray>()
+        val candidate = UlabWire.randomBytes(32)
+        val qr = "ULABQR1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(candidate)
+        UlabServer(temp.newFolder(), { states.add(it) }, {}, {}, 0, clock::get).use { server ->
+            val started = clock.get()
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(120))
+            assertThrows(IllegalStateException::class.java) {
+                server.start(qr, { persisted.add(it.copyOf()) }, started)
+            }
+            assertTrue(persisted.isEmpty())
+            assertNull(server.localPort)
+
+            server.start(qr, { persisted.add(it.copyOf()) })
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(119))
+            val port = checkNotNull(server.localPort)
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 5000
+                val hello = UlabWire.handshakeRecord(candidate, 1, UlabWire.randomBytes(32))
+                socket.getOutputStream().write(hello)
+                val reply = socket.getInputStream().readNBytes(73)
+                assertEquals(73, reply.size)
+                clock.addAndGet(TimeUnit.SECONDS.toNanos(2))
+                socket.getOutputStream().write(UlabWire.handshakeRecord(candidate, 3, byteArrayOf(), hello + reply))
+                assertArrayEquals(candidate, persisted.await())
+            }
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(121))
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 5000
+                UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), candidate, true)
+            }
+            assertTrue(persisted.isEmpty())
+        }
+    }
+
+    @Test fun idleInvitationExpiresWithoutWaitingForAnotherConnection() {
+        val states = LinkedBlockingQueue<UlabServer.State>()
+        val candidate = UlabWire.randomBytes(32)
+        UlabServer(temp.newFolder(), { states.add(it) }, {}, {}, 0).use { server ->
+            val started = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(119_500)
+            server.start(UlabWire.hex(candidate), { fail("Expired key was saved") }, started)
+            assertTrue(states.await().running)
+            assertFalse(states.await().running)
+            assertNull(server.localPort)
+            server.start(UlabWire.hex(psk))
+            Socket("127.0.0.1", checkNotNull(server.localPort)).use { socket ->
+                socket.soTimeout = 5000
+                UlabWire.handshake(socket.getInputStream(), socket.getOutputStream(), psk, true)
+            }
+        }
+    }
+
     @Test fun authenticatedPairingReplacesExistingSecretOnlyAfterClientFinish() {
         val states = LinkedBlockingQueue<UlabServer.State>()
         val persisted = LinkedBlockingQueue<ByteArray>()
@@ -150,7 +262,7 @@ class UlabSessionTest {
         UlabServer(temp.newFolder(), { states.add(it) }, {}, {}, 0).use { server ->
             fun connect() = Socket("127.0.0.1", checkNotNull(server.localPort)).apply { soTimeout = 5000 }
             fun awaitHandshakeFailure() {
-                while (states.await().status != "Handshake failed") { /* wait for disconnected state */ }
+                while (states.await().running) { /* wait for the failed invitation to stop */ }
             }
 
             server.start(UlabWire.hex(candidate), ::save)

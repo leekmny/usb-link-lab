@@ -47,7 +47,8 @@ internal object UlabWire {
     const val DEADLINE_MS = 10_000
     private const val FIXED = 72
     private const val TAG = 32
-    private const val QR = "ULABQR1:"
+    const val QR = "ULABQR1:"
+    private const val FIXTURE_DIGEST = "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"
     private val magic = "ULAB0001".toByteArray()
     private val random = SecureRandom()
     private val hexChars = "0123456789abcdef"
@@ -66,17 +67,23 @@ internal object UlabWire {
     }
 
     fun parsePsk(input: String): ByteArray {
-        val text = input.trim()
-        if (text.length == 64 && text.all { it in "0123456789abcdefABCDEF" }) return unhex(text)
-        if (text.startsWith(QR)) {
-            val payload = text.removePrefix(QR)
-            if (payload.matches(Regex("[A-Za-z0-9_-]{43}"))) {
-                val bytes = Base64.getUrlDecoder().decode(payload)
-                if (Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == payload) return bytes
+        val error = "Enter 64 hex digits or a canonical ULABQR1 payload"
+        val bytes = if (input.startsWith(QR)) {
+            val payload = input.removePrefix(QR)
+            require(payload.matches(Regex("[A-Za-z0-9_-]{43}"))) { error }
+            Base64.getUrlDecoder().decode(payload).also {
+                require(Base64.getUrlEncoder().withoutPadding().encodeToString(it) == payload) { error }
             }
+        } else {
+            require(input.length == 64) { error }
+            unhex(input)
         }
-        throw IllegalArgumentException("Enter 64 hex digits or a canonical ULABQR1 payload")
+        require(hex(sha256(bytes)) != FIXTURE_DIGEST) { "The public test key cannot be used for pairing" }
+        return bytes
     }
+
+    fun readInvitationPrefix(input: InputStream, beforeRead: () -> Unit): ByteArray =
+        input.exact(magic.size, beforeRead).also { checkWire(it.contentEquals(magic), "Invalid pairing prefix") }
 
     private fun mac(key: ByteArray, vararg parts: ByteArray): ByteArray =
         Mac.getInstance("HmacSHA256").run {
