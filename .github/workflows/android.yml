@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    branches: [main, 'integration/**']
+    branches: [main]
     paths: ['apps/android/**', 'protocol/**', '.github/workflows/android.yml']
   pull_request:
     branches: [main, 'integration/**']
@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -17,6 +20,16 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+      - name: Cache Gradle and Robolectric dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository
+          key: android-deps-v1-${{ runner.os }}-gradle-8.10.2-${{ hashFiles('apps/android/**/*.gradle.kts', 'apps/android/gradle.properties') }}
+          restore-keys: |
+            android-deps-v1-${{ runner.os }}-gradle-8.10.2-
       - name: Set up JDK 17, Gradle 8.10.2, and Android SDK 35
         run: |
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
